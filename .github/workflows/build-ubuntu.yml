@@ -1,0 +1,137 @@
+name: Build Ubuntu release
+
+# Builds installable Ubuntu packages (.deb + AppImage) and publishes them
+# to a GitHub Release.
+#
+# Triggers:
+#   - pushing a tag like ubuntu-v1.2.4
+#   - manually from the Actions tab (choose the release tag to create/update)
+
+on:
+  push:
+    tags:
+      - 'ubuntu-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create or update (e.g. ubuntu-v1.2.4)'
+        required: true
+        default: 'ubuntu-v1.2.4'
+      prerelease:
+        description: 'Mark the release as a pre-release'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ubuntu-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build .deb and AppImage (Ubuntu 24.04 x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements-build.txt
+
+      - name: Install Node dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify Linux build prerequisites
+        run: python -B build/build_linux.py --check
+
+      - name: Build .deb and AppImage
+        run: python -B build/build_linux.py
+
+      - name: Collect release assets and checksums
+        id: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          # build_linux.py writes to dist_output/linux-<timestamp>-<rand>/
+          out_dir="$(ls -dt dist_output/linux-* | head -n 1)"
+          echo "Build output: $out_dir"
+          cp "$out_dir"/*.deb "$out_dir"/*.AppImage release-assets/
+          cd release-assets
+          sha256sum ./*.deb ./*.AppImage > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: primigenius-ubuntu-x64
+          path: release-assets/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          cat > release-notes.md <<EOF
+          PrimiGenius ${version} for Ubuntu (x86_64), built from the \`ubuntu-port\` branch.
+
+          ## Install
+
+          **.deb (recommended):**
+          \`\`\`bash
+          sudo apt install ./PrimiGenius-${version}-amd64.deb
+          systemctl --user enable --now podman.socket
+          \`\`\`
+          The package depends on \`podman | docker.io\`, so apt installs a container engine automatically.
+
+          **AppImage:**
+          \`\`\`bash
+          chmod +x PrimiGenius-${version}-x86_64.AppImage
+          ./PrimiGenius-${version}-x86_64.AppImage
+          \`\`\`
+          The AppImage still needs a system Podman (preferred) or Docker service.
+
+          ## Notes
+
+          - Ubuntu 22.04/24.04 x64. Data lives in \`~/.local/share/primigenius\`.
+          - Container plugins work as on Windows; Windows native (.exe/.bat) plugins cannot run on Ubuntu.
+          - Java plugins use the system Java (install one with \`sudo apt install default-jre\` if needed).
+          - Verify downloads against \`SHA256SUMS.txt\`.
+          EOF
+          prerelease_flag=""
+          if [ "$PRERELEASE" = "true" ]; then
+            prerelease_flag="--prerelease"
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG exists; uploading assets (clobber)."
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "PrimiGenius ${version} for Ubuntu" \
+              --notes-file release-notes.md \
+              $prerelease_flag
+          fi
+          gh release view "$RELEASE_TAG" --json url --jq .url
