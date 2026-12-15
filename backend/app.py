@@ -44,6 +44,7 @@ import gzip
 import secrets
 from plugin_archive import inspect_archive, inspect_install_archive, replace_plugin, pack_source, package_upload
 from plugin_source import source_index
+from platform_support import data_dir as _linux_data_dir, is_linux, java_executable_name
 from podman_manager import (
     PodmanManager,
     DEFAULT_DOCKERHUB_MIRRORS,
@@ -70,20 +71,27 @@ try:
 except: pass
 
 if getattr(sys, 'frozen', False):
-    # PyInstaller 打包后的 app.exe 运行
-    # sys.executable 是 .../resources/backend/app.exe
-    # APP_INSTALL_DIR 是主程序安装目录（PrimiGenius.exe 所在目录）
+    # PyInstaller 打包后运行（Windows: app.exe，Ubuntu: app）
+    # sys.executable 是 .../resources/backend/app[.exe]
+    # APP_INSTALL_DIR 是主程序安装目录（PrimiGenius 可执行文件所在目录）
     BASE_DIR = os.path.dirname(sys.executable)
     IS_FROZEN = True
     APP_INSTALL_DIR = os.path.abspath(os.path.join(BASE_DIR, '..', '..'))
-    PLUGINS_DIR = os.path.join(APP_INSTALL_DIR, 'plugins')
 else:
     # 源码运行（开发环境）
     # BASE_DIR = backend/   APP_INSTALL_DIR = 项目根目录
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
     IS_FROZEN = False
     APP_INSTALL_DIR = os.path.abspath(os.path.join(BASE_DIR, '..'))
-    PLUGINS_DIR = os.path.join(APP_INSTALL_DIR, 'plugins')
+
+# Writable per-user state. Windows keeps the historical layout next to the
+# executable; Ubuntu uses the XDG data directory because the install tree
+# (/opt, /usr) is read-only for ordinary users. PRIMIGENIUS_DATA_DIR and
+# PRIMIGENIUS_PLUGINS_DIR override both.
+APP_DATA_DIR = _linux_data_dir() or APP_INSTALL_DIR
+os.makedirs(APP_DATA_DIR, exist_ok=True)
+PLUGINS_DIR = os.path.abspath(os.path.expanduser(
+    os.environ.get('PRIMIGENIUS_PLUGINS_DIR') or os.path.join(APP_DATA_DIR, 'plugins')))
 
 app = Flask(__name__)
 CORS(app)
@@ -134,7 +142,7 @@ from resource_state import StateDatabase, PersistentRegistry, BoundedWorkers, Ex
 from container_metrics import container_metrics
 from library_compat import resolve_library
 import atexit
-_LOG_JOURNAL = LogJournal(os.path.join(os.environ.get('PRIMIGENIUS_LOG_DIR') or os.path.join(APP_INSTALL_DIR, 'logs'), 'events.sqlite3'),
+_LOG_JOURNAL = LogJournal(os.path.join(os.environ.get('PRIMIGENIUS_LOG_DIR') or os.path.join(APP_DATA_DIR, 'logs'), 'events.sqlite3'),
                           fresh_session=__name__ == '__main__')
 atexit.register(_LOG_JOURNAL.close)
 _STATE_DATABASE = StateDatabase(os.path.join(os.path.dirname(_LOG_JOURNAL.path), 'state.sqlite3'))
@@ -203,7 +211,7 @@ def _podman_suspend_busy_state():
         ) else 0,
     }
 
-_CUSTOM_MIRRORS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.primigenius_custom_mirrors.json')
+_CUSTOM_MIRRORS_FILE = os.path.join(APP_DATA_DIR, '.primigenius_custom_mirrors.json')
 _CUSTOM_MIRRORS_LOCK = threading.Lock()
 
 DEFAULT_REGISTRY_PROXIES = {
@@ -271,7 +279,7 @@ PRIORITY_IMAGE_NAMES = {
     'library/rocker/r-ver'
 }
 
-NETWORK_PROFILE_FILE = os.path.join(APP_INSTALL_DIR, '.primigenius_network_profile.json')
+NETWORK_PROFILE_FILE = os.path.join(APP_DATA_DIR, '.primigenius_network_profile.json')
 NETWORK_MODE_STRATEGIES = {
     'auto': {
         'search_sources': ['engine', 'hub', 'index', 'offline'],
@@ -1848,7 +1856,7 @@ def _start_podman_async():
                 get_docker_client()
                 log("[SYSTEM] OK Container engine ready")
                 return
-            log("[SYSTEM] [SETUP] Running auto setup to ensure WSL distro and Runtime service...")
+            log("[SYSTEM] [SETUP] Running auto setup to ensure the container runtime service...")
             ok, msg = mgr.auto_setup()
             if ok:
                 _podman_start_fail_count = 0
@@ -2143,8 +2151,8 @@ def _collect_final_logs(container, seen_set, on_line):
     container._primigenius_log_cursor = cursor
     cursor.read(container, on_line)
 
-# 默认输出目录和R包目录放在主程序安装目录下
-USER_DOCS = os.path.join(APP_INSTALL_DIR, 'outputs')
+# 默认输出目录：Windows 在安装目录下，Ubuntu 在 XDG 数据目录下
+USER_DOCS = os.path.join(APP_DATA_DIR, 'outputs')
 os.makedirs(USER_DOCS, exist_ok=True)
 
 
@@ -2581,9 +2589,9 @@ R_LEGACY_CUSTOM_IMAGES = (
 R_LIBRARY_GENERATION = f'r{R_VERSION}-bioc{BIOCONDUCTOR_VERSION}'
 R_LEGACY_LIBS_DIR = os.path.join(APP_INSTALL_DIR, 'r_libs')
 R_LEGACY_BACKEND_LIBS_DIR = os.path.join(BASE_DIR, 'r_libs')
-R_LIBS_DIR = os.path.join(APP_INSTALL_DIR, f'r_libs_{R_LIBRARY_GENERATION.replace(".", "_")}')
-R_RUNTIME_STATE_FILE = os.path.join(APP_INSTALL_DIR, '.primigenius_r_runtime.json')
-R_PACKAGE_LOCK_FILE = os.path.join(APP_INSTALL_DIR, '.primigenius_r_package.lock')
+R_LIBS_DIR = os.path.join(APP_DATA_DIR, f'r_libs_{R_LIBRARY_GENERATION.replace(".", "_")}')
+R_RUNTIME_STATE_FILE = os.path.join(APP_DATA_DIR, '.primigenius_r_runtime.json')
+R_PACKAGE_LOCK_FILE = os.path.join(APP_DATA_DIR, '.primigenius_r_package.lock')
 R_LIBS_DIR = resolve_library(R_LIBS_DIR, (R_LEGACY_LIBS_DIR, R_LEGACY_BACKEND_LIBS_DIR),
                              R_RUNTIME_STATE_FILE, R_VERSION, BIOCONDUCTOR_VERSION)
 os.makedirs(R_LIBS_DIR, exist_ok=True)
@@ -2843,16 +2851,18 @@ def _remove_custom_r_runtime_images(client):
     return removed_ids
 
 # ---- Java runtime management ----
-JAVA_DIR = os.path.join(APP_INSTALL_DIR, 'java')
+JAVA_DIR = os.path.join(APP_DATA_DIR, 'java')
 JAVA_JRE_DIR = os.path.join(JAVA_DIR, 'jre')
-JAVA_EXE = os.path.join(JAVA_JRE_DIR, 'bin', 'java.exe')
-JAVA_JAVAW_EXE = os.path.join(JAVA_JRE_DIR, 'bin', 'javaw.exe')
+JAVA_EXE = os.path.join(JAVA_JRE_DIR, 'bin', java_executable_name())
+JAVA_JAVAW_EXE = os.path.join(JAVA_JRE_DIR, 'bin', java_executable_name(gui=True))
 DEFAULT_JAVA_VERSION = '8'
 _JAVA_RUNTIMES = {
     '8': {
         'label': 'JRE 8',
         'dir': JAVA_JRE_DIR,
-        'zip_names': ('jre8.zip',),
+        # Windows ships a JRE zip; Ubuntu uses a Linux JRE tarball when
+        # bundled, otherwise the system Java (see get_java_exe).
+        'zip_names': ('jre8-linux.tar.gz', 'jre8.tar.gz', 'jre8.zip') if is_linux() else ('jre8.zip',),
     },
 }
 _JAVA_READY = {}
@@ -2876,8 +2886,24 @@ def _java_home(version=None):
 
 def _java_exe_path(version=None, gui=False):
     home = _java_home(version)
-    exe_name = 'javaw.exe' if gui else 'java.exe'
-    return os.path.join(home, 'bin', exe_name)
+    return os.path.join(home, 'bin', java_executable_name(gui=gui))
+
+
+def _system_java():
+    """System Java on Ubuntu: JAVA_HOME first, then PATH."""
+    if not is_linux():
+        return None, None
+    java_home = os.environ.get('JAVA_HOME', '').strip()
+    if java_home:
+        candidate = os.path.join(java_home, 'bin', 'java')
+        if os.path.isfile(candidate):
+            return candidate, java_home
+    found = shutil.which('java')
+    if found:
+        real = os.path.realpath(found)
+        home = os.path.dirname(os.path.dirname(real))
+        return found, home if os.path.isdir(os.path.join(home, 'bin')) else None
+    return None, None
 
 def _find_embedded_jre_zip(version=None):
     version, spec = _java_runtime_spec(version)
@@ -2901,7 +2927,8 @@ def _find_embedded_jre_zip(version=None):
     return None
 
 def _find_extracted_java_home(root_dir):
-    java_bin = os.path.join(root_dir, 'bin', 'java.exe')
+    exe_name = java_executable_name()
+    java_bin = os.path.join(root_dir, 'bin', exe_name)
     if os.path.isfile(java_bin):
         return root_dir
     try:
@@ -2909,7 +2936,7 @@ def _find_extracted_java_home(root_dir):
             item_path = os.path.join(root_dir, item)
             if not os.path.isdir(item_path):
                 continue
-            java_bin = os.path.join(item_path, 'bin', 'java.exe')
+            java_bin = os.path.join(item_path, 'bin', exe_name)
             if os.path.isfile(java_bin):
                 return item_path
     except Exception:
@@ -2933,9 +2960,16 @@ def ensure_java_environment(version=None, progress_cb=None):
 
     zip_path = _find_embedded_jre_zip(version)
     if not zip_path:
-        log(f"[ERROR] Embedded {label} zip not found. Cannot setup Java environment offline.")
+        system_java, _ = _system_java()
+        if system_java:
+            log(f"[SYSTEM] Using system Java: {system_java}")
+            _JAVA_READY[version] = True
+            if progress_cb:
+                progress_cb(100, 'System Java ready')
+            return True
+        log(f"[ERROR] Embedded {label} archive not found and no system Java on PATH.")
         if progress_cb:
-            progress_cb(100, f'{label} not embedded in installation')
+            progress_cb(100, f'{label} not embedded in installation; install a JRE (e.g. sudo apt install default-jre) and retry')
         return False
 
     if progress_cb:
@@ -2947,15 +2981,19 @@ def ensure_java_environment(version=None, progress_cb=None):
         if os.path.isdir(extract_dir):
             shutil.rmtree(extract_dir)
         os.makedirs(extract_dir, exist_ok=True)
-        with _zf.ZipFile(zip_path, 'r') as zf:
-            if progress_cb:
-                progress_cb(20, 'Extracting JRE files...')
-            zf.extractall(extract_dir)
-            if progress_cb:
-                progress_cb(80, 'Organizing JRE directory...')
+        if progress_cb:
+            progress_cb(20, 'Extracting JRE files...')
+        if zip_path.endswith(('.tar.gz', '.tgz', '.tar.xz', '.tar')):
+            with tarfile.open(zip_path, 'r:*') as tf:
+                tf.extractall(extract_dir, filter='data')
+        else:
+            with _zf.ZipFile(zip_path, 'r') as zf:
+                zf.extractall(extract_dir)
+        if progress_cb:
+            progress_cb(80, 'Organizing JRE directory...')
         extracted_home = _find_extracted_java_home(extract_dir)
         if not extracted_home:
-            raise RuntimeError(f'java.exe not found in {zip_path}')
+            raise RuntimeError(f'{java_executable_name()} not found in {zip_path}')
         if os.path.isdir(target_dir):
             shutil.rmtree(target_dir)
         shutil.move(extracted_home, target_dir)
@@ -2964,6 +3002,11 @@ def ensure_java_environment(version=None, progress_cb=None):
                 shutil.rmtree(extract_dir)
         except Exception:
             pass
+        if os.path.isfile(target_java) and is_linux():
+            try:
+                os.chmod(target_java, 0o755)
+            except OSError:
+                pass
         _JAVA_READY[version] = os.path.isfile(target_java)
         if _JAVA_READY[version]:
             if progress_cb:
@@ -2987,9 +3030,10 @@ def ensure_java_environment(version=None, progress_cb=None):
 
 def get_java_home(version=None):
     home = _java_home(version)
-    if os.path.isdir(home):
+    if os.path.isfile(os.path.join(home, 'bin', java_executable_name())):
         return home
-    return None
+    _, system_home = _system_java()
+    return system_home
 
 def get_java_exe(gui=True, version=None):
     if gui:
@@ -2999,7 +3043,8 @@ def get_java_exe(gui=True, version=None):
     java = _java_exe_path(version, gui=False)
     if os.path.isfile(java):
         return java
-    return None
+    system_java, _ = _system_java()
+    return system_java
 
 def get_plugin_java_version(cfg):
     for key in ('java_version', 'java_runtime', 'required_java', 'required_java_version'):
@@ -3421,6 +3466,9 @@ def _check_offline_r_space(manifest):
         existing = os.path.dirname(existing)
     if shutil.disk_usage(existing).free < required:
         raise RuntimeError(f'R environment needs at least {required // (1024*1024)} MiB free on the runtime disk')
+    if is_linux():
+        # Native Podman storage shares the host filesystem checked above.
+        return
     result = mgr._run_wsl("df -Pk /var/lib/containers/storage | tail -1", timeout=10)
     if result is None or result.returncode != 0:
         raise RuntimeError('Cannot verify free space in the runtime filesystem')
@@ -6060,7 +6108,7 @@ def _run_native_gui_plugin(cfg, data):
             import subprocess
             import threading
 
-            java_dir = os.path.join(APP_INSTALL_DIR, 'java')
+            java_dir = JAVA_DIR
             os.makedirs(java_dir, exist_ok=True)
             log_file = os.path.join(java_dir, 'gui_stderr.log')
 
@@ -6138,19 +6186,25 @@ def _run_native_gui_plugin(cfg, data):
                 _native_process_snapshot(proc)
                 log(f"[SYSTEM] Java process PID: {proc.pid}")
             else:
-                bat_path = os.path.join(java_dir, 'launch_gui.bat')
-                with open(bat_path, 'w', encoding='utf-8') as bf:
-                    bf.write('@echo off\n')
-                    bf.write(f'"{java_exe}" {" ".join(jvm_args_list)} -jar "{jar_path}" {" ".join(app_args_list)} 2>"{log_file}"\n')
-
-                vbs_path = os.path.join(java_dir, 'launch_gui.vbs')
-                with open(vbs_path, 'w', encoding='utf-8') as vf:
-                    vf.write('Set objShell = CreateObject("WScript.Shell")\n')
-                    vf.write(f'objShell.Run """{bat_path}""", 0, False\n')
-                subprocess.Popen(
-                    ['wscript.exe', '//B', '//Nologo', vbs_path],
-                    cwd=os.path.expanduser('~'),
+                # Ubuntu: launch directly, keeping DISPLAY/Wayland from the session.
+                env = os.environ.copy()
+                if java_home:
+                    env['JAVA_HOME'] = java_home
+                    env['PATH'] = os.path.join(java_home, 'bin') + os.pathsep + env.get('PATH', '')
+                working_dir = java_dir
+                if cfg.get('working_dir'):
+                    configured_cwd = os.path.join(cfg['plugin_dir'], cfg['working_dir'])
+                    if os.path.isdir(configured_cwd):
+                        working_dir = configured_cwd
+                launch_cmd = [java_console_exe] + jvm_args_list + ['-jar', jar_path] + app_args_list
+                log(f"[SYSTEM] Launching: {' '.join(launch_cmd)}")
+                log_fh = open(log_file, 'w', encoding='utf-8', errors='replace')
+                proc = subprocess.Popen(
+                    launch_cmd, cwd=working_dir, env=env,
+                    stdout=log_fh, stderr=log_fh, start_new_session=True,
                 )
+                _native_process_snapshot(proc)
+                log(f"[SYSTEM] Java process PID: {proc.pid}")
 
             def _tail_java_log():
                 import time
@@ -6198,7 +6252,7 @@ def _run_native_gui_plugin(cfg, data):
         if not os.path.exists(command_path):
             return jsonify({"status": "error", "message": f"启动文件未找到: {launch_command}"})
 
-        app_args = shlex.split(str(cfg.get('app_args') or ''), posix=False)
+        app_args = shlex.split(str(cfg.get('app_args') or ''), posix=os.name != 'nt')
         env = os.environ.copy()
         if java_home:
             env['JAVA_HOME'] = java_home
@@ -6207,13 +6261,22 @@ def _run_native_gui_plugin(cfg, data):
         try:
             import subprocess
 
-            log_file = os.path.join(APP_INSTALL_DIR, 'java', 'gui_stderr.log')
+            log_file = os.path.join(JAVA_DIR, 'gui_stderr.log')
             os.makedirs(os.path.dirname(log_file), exist_ok=True)
             log_fh = open(log_file, 'w', encoding='utf-8', errors='replace')
 
             if os.name == 'nt' and command_path.lower().endswith(('.bat', '.cmd')):
                 launch_cmd = [os.environ.get('COMSPEC', 'cmd.exe'), '/c', command_path] + app_args
+            elif is_linux() and command_path.lower().endswith(('.bat', '.cmd', '.exe', '.msi')):
+                return jsonify({"status": "error", "message": f"该插件的原生程序是 Windows 版本（{launch_command}），无法在 Ubuntu 上直接运行；请使用容器版插件或 Linux 版原生程序。"})
+            elif is_linux() and command_path.lower().endswith('.sh'):
+                launch_cmd = ['/bin/bash', command_path] + app_args
             else:
+                if is_linux() and not os.access(command_path, os.X_OK):
+                    try:
+                        os.chmod(command_path, 0o755)
+                    except OSError:
+                        pass
                 launch_cmd = [command_path] + app_args
 
             log(f"[SYSTEM] Launching command: {' '.join(launch_cmd)}")
@@ -7955,7 +8018,7 @@ _r_packages_cache = {'packages': None, 'time': 0}
 _r_packages_cache_lock = threading.RLock()
 _R_PKG_CACHE_TTL = 30  # seconds
 _r_libs_revision = 0
-R_PREFLIGHT_CACHE_FILE = os.path.join(APP_INSTALL_DIR, f'.primigenius_r_preflight_cache_{R_LIBRARY_GENERATION}.json')
+R_PREFLIGHT_CACHE_FILE = os.path.join(APP_DATA_DIR, f'.primigenius_r_preflight_cache_{R_LIBRARY_GENERATION}.json')
 _R_PREFLIGHT_CACHE_MAX = 256
 _r_preflight_cache_lock = threading.Lock()
 
@@ -10084,7 +10147,7 @@ def podman_wsl_status():
     runtime = mgr.runtime.status()
     return jsonify({
         'status': 'success', 'wsl_enabled': exists, 'wsl2_feature_enabled': exists,
-        'depends_on_wsl': platform.system() == 'Windows', 'wsl_default_version': None,
+        'depends_on_wsl': platform.system() == 'Windows', 'platform': sys.platform, 'wsl_default_version': None,
         'wsl_distro_version': 2 if exists else None, 'wsl_distro_registered': exists,
         'wsl_status_text': 'connected' if ready else 'registered' if exists else 'not deployed',
         'wsl_distro_list_text': '', 'podman_available': mgr.is_podman_available(),
@@ -10254,7 +10317,8 @@ if __name__ == '__main__':
     if '--prepare-offline-r' in sys.argv:
         # NSIS launches this as the interactive user, so WSL registration and
         # package-library ownership match the eventual application session.
-        result_dir = os.path.join(APP_INSTALL_DIR, 'resources', 'r-environment', 'stage')
+        result_dir = (os.path.join(APP_DATA_DIR, 'r-environment-stage') if is_linux()
+                      else os.path.join(APP_INSTALL_DIR, 'resources', 'r-environment', 'stage'))
         os.makedirs(result_dir, exist_ok=True)
         exit_code, detail = 1, ''
         try:

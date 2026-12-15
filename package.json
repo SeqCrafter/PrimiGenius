@@ -10,7 +10,9 @@
     "start": "electron .",
     "dist": "python -B build/build_installer.py",
     "runtime:verify": "python -B runtime/bundle.py --verify",
-    "dist:release": "python -B build/build_installer.py --release"
+    "dist:release": "python -B build/build_installer.py --release",
+    "dist:linux": "python3 -B build/build_linux.py",
+    "dist:linux:check": "python3 -B build/build_linux.py --check"
   },
   "devDependencies": {
     "electron": "^28.0.0",
@@ -149,7 +151,36 @@
         "owner": "jianbai-design",
         "repo": "PrimiGenius"
       }
-    ]
+    ],
+    "linux": {
+      "target": [
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Science",
+      "icon": "build/icons",
+      "maintainer": "PrimiGenius contributors",
+      "synopsis": "Bioinformatics analysis desktop with container runtime",
+      "description": "PrimiGenius brings CLI tools, R tools, workflow building, container management and result viewing into one desktop interface. On Ubuntu it uses the system Podman (preferred) or Docker service."
+    },
+    "deb": {
+      "depends": [
+        "podman | docker.io"
+      ]
+    },
+    "appImage": {
+      "artifactName": "PrimiGenius-${version}-${arch}.${ext}"
+    }
   },
   "dependencies": {
     "docx-preview": "0.4.1",

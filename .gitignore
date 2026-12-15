@@ -36,6 +36,8 @@ backend/build/
 backend/plugins/
 backend/podman-data/
 build/*/
+!build/icons/
+!build/icons/*.png
 build/*.exe
 build/*.msi
 build/*.zip

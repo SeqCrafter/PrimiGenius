@@ -1,10 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
+import sys
 
 _spec_file = globals().get('__file__', 'app.spec')
 _spec_dir = os.path.abspath(os.path.dirname(_spec_file)) if os.path.dirname(_spec_file) else os.getcwd()
-_icon_path = os.path.abspath(os.path.join(_spec_dir, '..', 'build', 'icon.ico'))
+_icon_name = 'icon.ico' if sys.platform.startswith('win') else 'icon.png'
+_icon_path = os.path.abspath(os.path.join(_spec_dir, '..', 'build', _icon_name))
 _icon_arg = _icon_path if os.path.exists(_icon_path) else None
 
 a = Analysis(
@@ -46,11 +48,8 @@ a = Analysis(
         'docker.utils.json_stream',
         'docker.utils.proxy',
         'docker.utils.socket',
-        'win32file',
-        'win32pipe',
-        'win32event',
-        'win32api',
-    ],
+    ] + (['win32file', 'win32pipe', 'win32event', 'win32api']
+         if sys.platform.startswith('win') else []),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -70,7 +69,9 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    console=False,
+    # Windows hides the backend console; on Ubuntu the Electron parent reads
+    # the PRIMIGENIUS_API_PORT handshake from stdout, so keep it attached.
+    console=not sys.platform.startswith('win'),
     icon=_icon_arg,
     disable_windowed_traceback=False,
     argv_emulation=False,

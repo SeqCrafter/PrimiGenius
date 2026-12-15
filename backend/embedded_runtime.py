@@ -1,17 +1,24 @@
-"""Own the in-process Libpod engine and its local Windows/WSL transport.
+"""Own the container-engine connection on Windows and Ubuntu.
 
-No Windows Podman client, TCP endpoint, or service-discovery fallback is used.
+Windows: the in-process Libpod engine behind the local WSL transport; no
+Windows Podman client, TCP endpoint, or service-discovery fallback is used.
+Ubuntu: the system Podman (preferred) or Docker service, reached through
+its Unix socket; PrimiGenius never installs or removes that engine, it only
+starts a user-level Podman service when none is listening yet.
 The manager remains the sole owner of recovery and retry scheduling.
 """
 import hashlib
 import json
 import ntpath
 import os
+import shutil
 import subprocess
 import threading
 import time
 
 import docker
+from platform_support import (container_socket_candidates, default_podman_socket,
+                              find_container_socket, is_linux)
 from runtime_migration import MigrationError, PENDING, VERSION_COMMAND, migrate_existing, recover_pending
 
 RUNTIME_PROBE_TIMEOUT = 3.0
@@ -28,7 +35,11 @@ def _wsl_bind_source(source):
 class OwnedDockerClient(docker.DockerClient):
     def __init__(self, *, owner, **kwargs):
         super().__init__(**kwargs)
-        self._control = docker.APIClient(base_url=kwargs['base_url'] + '-control',
+        base_url = kwargs.get('base_url') or ''
+        # The separate control channel is a Windows bridge feature; a native
+        # Unix socket serves stop/kill on the same endpoint.
+        control_url = base_url + '-control' if base_url.startswith('npipe://') else base_url
+        self._control = docker.APIClient(base_url=control_url,
                                          version=kwargs.get('version', '1.41'), timeout=10)
         self.api.stop_container = self._control.stop
         self.api.stop = self._control.stop
@@ -68,6 +79,8 @@ class OwnedDockerClient(docker.DockerClient):
 
 
 class EmbeddedRuntime:
+    native = False  # True on Ubuntu (system Podman/Docker); set in __init__
+
     def __init__(self, manager):
         self.manager = manager
         roots = [os.path.join(manager.app_install_dir, 'resources', 'runtime'),
@@ -79,10 +92,19 @@ class EmbeddedRuntime:
                              manager.runtime_channel, os.environ.get('USERDOMAIN', ''),
                              os.environ.get('USERNAME', '')))
         self.identity = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:24]
-        self.pipe = r'\\.\pipe\primigenius-' + self.identity
-        self.url = 'npipe:////./pipe/primigenius-' + self.identity
-        self.control_url = self.url + '-control'
-        self.socket = '/run/primigenius/' + self.identity + '/engine.sock'
+        # Ubuntu uses the system Podman/Docker Unix socket instead of the
+        # owned WSL distribution and its Windows named-pipe bridge.
+        self.native = is_linux()
+        if self.native:
+            self.socket = find_container_socket() or default_podman_socket()
+            self.pipe = self.socket
+            self.url = 'unix://' + self.socket
+            self.control_url = self.url
+        else:
+            self.pipe = r'\\.\pipe\primigenius-' + self.identity
+            self.url = 'npipe:////./pipe/primigenius-' + self.identity
+            self.control_url = self.url + '-control'
+            self.socket = '/run/primigenius/' + self.identity + '/engine.sock'
         self.process = None
         self.client = None
         self.last_error = ''
@@ -92,6 +114,9 @@ class EmbeddedRuntime:
         self.migration_blocked = False
 
     def manifest(self):
+        if self.native:
+            return {'engine': 'native-podman', 'schema_version': 1,
+                    'podman_version': self.engine_info.get('version', '')}
         with open(os.path.join(self.bundle, 'manifest.json'), encoding='utf-8') as f:
             data = json.load(f)
         if data.get('engine') != 'primigenius-libpod' or data.get('schema_version') != 1:
@@ -99,6 +124,8 @@ class EmbeddedRuntime:
         return data
 
     def validate(self):
+        if self.native:
+            return self.manifest()
         data = self.manifest()
         required = ('primigenius-engine', 'primigenius-bridge-linux', 'primigenius-bridge.exe')
         signature = [(n, os.stat(os.path.join(self.bundle, n)).st_size,
@@ -118,6 +145,14 @@ class EmbeddedRuntime:
         return data
 
     def available(self):
+        if self.native:
+            self._refresh_socket()
+            if os.path.exists(self.socket) or shutil.which('podman') or shutil.which('docker'):
+                return True
+            self.last_error = ('No container engine found. Install Podman '
+                               '(sudo apt install podman) and enable its user socket '
+                               '(systemctl --user enable --now podman.socket), then retry.')
+            return False
         try:
             self.validate()
             return True
@@ -125,11 +160,23 @@ class EmbeddedRuntime:
             self.last_error = str(exc)
             return False
 
+    def _refresh_socket(self):
+        """Re-discover the native engine socket if the known one vanished."""
+        if not self.native or os.path.exists(self.socket):
+            return
+        found = find_container_socket()
+        if found and found != self.socket:
+            self.socket = found
+            self.pipe = found
+            self.url = 'unix://' + found
+            self.control_url = self.url
+            self.close_client()
+
     def api_client(self, timeout=3):
         return docker.APIClient(base_url=self.control_url, version='1.41', timeout=timeout)
 
     def request(self, method, path, **kwargs):
-        """Unversioned internal/Libpod request over the SDK's npipe adapter."""
+        """Unversioned internal/Libpod request over the local engine transport."""
         timeout = kwargs.pop('timeout', 3)
         client = self.api_client(timeout=timeout)
         try:
@@ -142,6 +189,8 @@ class EmbeddedRuntime:
 
     def ping(self, timeout=RUNTIME_PROBE_TIMEOUT):
         with self._lock:
+            if self.native:
+                return self._ping_native(timeout)
             if self.process is not None and self.process.poll() is not None:
                 self.last_error = 'Runtime bridge exited; see runtime-bridge.log'
                 self.close_client()
@@ -169,6 +218,82 @@ class EmbeddedRuntime:
                 if response is not None:
                     response.close()
 
+    def _ping_native(self, timeout):
+        """Probe the system Podman/Docker socket (Docker-compatible API)."""
+        self._refresh_socket()
+        if not os.path.exists(self.socket):
+            self.last_error = f'Container engine socket not found: {self.socket}'
+            self.close_client()
+            return False
+        try:
+            if self.client is None:
+                self.client = self.api_client(timeout=timeout)
+            version = self.client.version()
+            if not isinstance(version, dict) or not version.get('Version'):
+                raise RuntimeError('The connected socket is not a Podman/Docker engine')
+            components = version.get('Components') or []
+            names = ' '.join(str(c.get('Name', '')) for c in components if isinstance(c, dict)).lower()
+            engine = 'podman' if ('podman' in names or 'podman' in self.socket) else 'docker'
+            self.engine_info = {'engine': engine, 'version': str(version['Version']),
+                                'api_version': str(version.get('ApiVersion', '')),
+                                'socket': self.socket}
+            self.last_error = ''
+            return True
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.close_client()
+            return False
+
+    def _start_native(self, timeout):
+        """Start a user-level Podman service when no engine is listening.
+
+        An already-running system Podman/Docker is used as-is and is never
+        stopped by PrimiGenius; only a service process spawned here is owned.
+        """
+        deadline = time.monotonic() + timeout
+        if self.ping(timeout=min(RUNTIME_PROBE_TIMEOUT, max(0.05, deadline - time.monotonic()))):
+            return True
+        # Prefer the packaged systemd user socket when available.
+        if shutil.which('systemctl'):
+            try:
+                subprocess.run(['systemctl', '--user', 'start', 'podman.socket'],
+                               capture_output=True, timeout=15)
+            except Exception:
+                pass
+            self._refresh_socket()
+            if self.ping(timeout=min(RUNTIME_PROBE_TIMEOUT, max(0.05, deadline - time.monotonic()))):
+                return True
+        podman = shutil.which('podman')
+        if not podman:
+            if shutil.which('docker'):
+                self.last_error = ('Docker is installed but its socket is not reachable. '
+                                   'Start Docker (sudo systemctl start docker) or install Podman, then retry.')
+            else:
+                self.available()  # fills last_error with the install hint
+            return False
+        self.socket = default_podman_socket()
+        self.pipe = self.socket
+        self.url = 'unix://' + self.socket
+        self.control_url = self.url
+        self.close_client()
+        os.makedirs(os.path.dirname(self.socket), exist_ok=True)
+        log_path = os.path.join(self.manager.podman_data_dir, 'runtime-service.log')
+        os.makedirs(self.manager.podman_data_dir, exist_ok=True)
+        with open(log_path, 'wb') as log:
+            self.process = subprocess.Popen(
+                [podman, 'system', 'service', '--time=0', 'unix://' + self.socket],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                start_new_session=True)
+        while time.monotonic() < deadline:
+            if self.ping(timeout=min(RUNTIME_PROBE_TIMEOUT, max(0.05, deadline - time.monotonic()))):
+                return True
+            if self.process.poll() is not None:
+                break
+            time.sleep(0.2)
+        self.last_error = self.last_error or f'Podman service did not start; see {log_path}'
+        self.stop_bridge()
+        return False
+
     def close_client(self):
         client, self.client = self.client, None
         if client is not None:
@@ -176,6 +301,8 @@ class EmbeddedRuntime:
 
     def start(self, timeout=40):
         with self._lock:
+            if self.native:
+                return self._start_native(timeout)
             deadline = time.monotonic() + timeout
             if self.ping(timeout=min(RUNTIME_PROBE_TIMEOUT, max(0.05, deadline-time.monotonic()))):
                 return True
@@ -239,6 +366,11 @@ class EmbeddedRuntime:
 
     def stop(self):
         with self._lock:
+            if self.native:
+                # Only release our client and any service process we spawned;
+                # a system Podman/Docker keeps running for other applications.
+                self.stop_bridge()
+                return
             if self.ping():
                 try:
                     response, client = self.request('POST', '/primigenius/shutdown')
@@ -254,8 +386,10 @@ class EmbeddedRuntime:
     def status(self):
         state = self.manager._connection_state
         state = {'degraded': 'recovering', 'backoff': 'recovering', 'recovery_failed': 'attention'}.get(state, state)
-        return {'state': state, 'transport': 'npipe-stdio-unix',
+        return {'state': state,
+                'transport': 'unix-socket' if self.native else 'npipe-stdio-unix',
                 'storage_missing': bool(getattr(self.manager, '_wsl_storage_missing', False)),
-                'engine': 'primigenius-libpod', 'engine_version': self.engine_info.get('version', ''),
+                'engine': self.engine_info.get('engine', 'native-podman') if self.native else 'primigenius-libpod',
+                'engine_version': self.engine_info.get('version', ''),
                 'engine_ready': state == 'ready', 'last_error': self.last_error if state not in ('stopped', 'undeployed') else '',
                 'next_retry_seconds': max(0, round(self.manager._service_retry_after-time.monotonic(), 1))}

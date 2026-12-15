@@ -12,6 +12,7 @@ import shlex
 import queue
 import locale
 from embedded_runtime import EmbeddedRuntime, RUNTIME_PROBE_TIMEOUT
+from platform_support import data_dir as _linux_data_dir, is_linux
 
 DEFAULT_DOCKERHUB_MIRRORS = [
     'docker.1ms.run',
@@ -316,6 +317,7 @@ def _prepend_path_once(path_value, new_entry):
 class PodmanManager:
     _instance = None
     _lock = threading.Lock()
+    native = False  # True on Ubuntu (system Podman/Docker); set in __init__
 
     def __new__(cls, *args, **kwargs):
         with cls._lock:
@@ -338,16 +340,30 @@ class PodmanManager:
                     os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
         self.app_install_dir = app_install_dir
-        self.podman_dir = os.path.join(app_install_dir, 'podman')
+        self.native = is_linux()
+        # Ubuntu: writable state lives in the XDG data directory (the install
+        # tree may be read-only); Windows keeps state next to the executable.
+        state_root = _linux_data_dir() if self.native else app_install_dir
+        self.podman_dir = os.path.join(state_root, 'podman')
         self.runtime_channel = _runtime_channel()
         data_dir_name = 'podman-data-dev' if self.runtime_channel == 'dev' else 'podman-data'
         config_dir_name = 'podman-config-dev' if self.runtime_channel == 'dev' else 'podman-config'
-        self.podman_config_dir = os.path.join(app_install_dir, config_dir_name)
+        self.podman_config_dir = os.path.join(state_root, config_dir_name)
         self.machine_runtime_config = os.path.join(self.podman_config_dir, MACHINE_RUNTIME_CONFIG)
-        default_data_dir = os.path.join(app_install_dir, data_dir_name)
+        default_data_dir = os.path.join(state_root, data_dir_name)
         self.podman_data_dir = self._load_persisted_data_dir(default_data_dir)
-        self.machine_name, self.machine_selection_reason = self._select_machine_name()
-        self.wsl_distro_name = machine_to_wsl_distro_name(self.machine_name)
+        if self.native:
+            # No owned WSL distribution to discover or provision on Ubuntu;
+            # the system Podman/Docker service is the runtime.
+            self._runtime_selection_error = ''
+            self._runtime_provisioning_pending = False
+            self._runtime_fresh = False
+            self.machine_name = 'native-podman'
+            self.machine_selection_reason = 'Ubuntu system Podman/Docker service'
+            self.wsl_distro_name = self.machine_name
+        else:
+            self.machine_name, self.machine_selection_reason = self._select_machine_name()
+            self.wsl_distro_name = machine_to_wsl_distro_name(self.machine_name)
         global WSL_DISTRO_NAME
         WSL_DISTRO_NAME = self.wsl_distro_name
 
@@ -400,7 +416,7 @@ class PodmanManager:
 
         self._machine_lock = threading.Lock()
 
-        logger.info(f'[RuntimeManager] Initialized Linux container helper')
+        logger.info('[RuntimeManager] Initialized %s container helper', 'native Ubuntu' if self.native else 'embedded WSL')
         logger.info(f'[RuntimeManager] Data dir: {self.podman_data_dir}')
         logger.info(f'[RuntimeManager] Config dir: {self.podman_config_dir}')
 
@@ -506,7 +522,12 @@ class PodmanManager:
 
     @staticmethod
     def host_path_to_wsl(host_path):
-        """Convert an absolute Windows drive path to the corresponding WSL mount path."""
+        """Convert an absolute Windows drive path to the corresponding WSL mount path.
+
+        On Ubuntu the host path is already the container-engine path.
+        """
+        if is_linux():
+            return os.path.abspath(str(host_path or '').strip())
         value = os.path.abspath(str(host_path or '').strip())
         drive, tail = os.path.splitdrive(value)
         if not drive or drive.startswith('\\\\'):
@@ -690,18 +711,41 @@ class PodmanManager:
         # Native GUI/Java children retain the real Windows user profile.
         self._ensure_base_config_files()
 
+    def _native_engine_cli(self):
+        """Podman CLI when present, else the Docker CLI as a fallback."""
+        return shutil.which('podman') or shutil.which('docker') or 'podman'
+
     def _run_podman(self, args, timeout=60, capture=True):
-        cmd = ['wsl.exe', '-d', self.wsl_distro_name, '-u', 'root', '--exec', 'podman'] + list(args)
+        if self.native:
+            cmd = [self._native_engine_cli()] + list(args)
+        else:
+            cmd = ['wsl.exe', '-d', self.wsl_distro_name, '-u', 'root', '--exec', 'podman'] + list(args)
         return _run_hidden(cmd, timeout=timeout, capture=capture)
 
     def _run_podman_streaming(self, args, timeout=600):
-        cmd = ['wsl.exe', '-d', self.wsl_distro_name, '-u', 'root', '--exec', 'podman'] + list(args)
+        if self.native:
+            cmd = [self._native_engine_cli()] + list(args)
+        else:
+            cmd = ['wsl.exe', '-d', self.wsl_distro_name, '-u', 'root', '--exec', 'podman'] + list(args)
         return _run_hidden_streaming(cmd, timeout=timeout)
 
     def _run_wsl(self, cmd_str, timeout=30):
+        if self.native:
+            # The same shell snippets run directly on Ubuntu; when only the
+            # Docker CLI exists, alias podman to it for these commands.
+            if not shutil.which('podman') and shutil.which('docker'):
+                cmd_str = 'podman() { docker "$@"; }; ' + cmd_str
+            result = _run_hidden(['/bin/bash', '-c', cmd_str], timeout=timeout, capture=True)
+            if result is None:
+                logger.error('[RuntimeManager] native command failed (hidden runner returned None)')
+                return None
+            return _decode_completed_process(result)
         if platform.system() != 'Windows':
             return None
-        full_cmd = ['wsl', '-d', self.wsl_distro_name, '-u', 'root', '--exec', '/bin/bash', '-c', cmd_str]
+        if self.native:
+            full_cmd = ['/bin/bash', '-c', cmd_str]
+        else:
+            full_cmd = ['wsl', '-d', self.wsl_distro_name, '-u', 'root', '--exec', '/bin/bash', '-c', cmd_str]
         result = _run_hidden(full_cmd, timeout=timeout, capture=True)
         if result is None:
             logger.error('[RuntimeManager] wsl command failed (hidden runner returned None)')
@@ -755,12 +799,16 @@ class PodmanManager:
         retry_delay = str(os.environ.get('PRIMIGENIUS_PULL_RETRY_DELAY', '5s') or '5s').strip().lower()
         if not re.fullmatch(r'\d+(?:ms|s|m|h)', retry_delay):
             retry_delay = '5s'
-        pull_args = [
-            'podman', 'pull',
-            f'--retry={retry_count}',
-            f'--retry-delay={retry_delay}',
-            image_ref,
-        ]
+        if self.native and not shutil.which('podman'):
+            # Docker CLI has no --retry flags.
+            pull_args = ['docker', 'pull', image_ref]
+        else:
+            pull_args = [
+                'podman', 'pull',
+                f'--retry={retry_count}',
+                f'--retry-delay={retry_delay}',
+                image_ref,
+            ]
         env_parts = []
         if bypass_registry_mirrors:
             env_parts.append('CONTAINERS_REGISTRIES_CONF=/dev/null')
@@ -869,7 +917,7 @@ class PodmanManager:
                 detail = f' ({tail})' if tail else ''
                 yield f'ERROR: podman pull exited with code {rc}{detail}'
         except FileNotFoundError:
-            yield 'ERROR: wsl command not found'
+            yield 'ERROR: container engine command not found (install Podman: sudo apt install podman)' if self.native else 'ERROR: wsl command not found'
         except Exception as e:
             yield f'ERROR: {e}'
 
@@ -926,8 +974,23 @@ class PodmanManager:
             reg_content += '\n'
 
         reg_file = os.path.join(self.podman_config_dir, '_registries_tmp.conf')
+        os.makedirs(self.podman_config_dir, exist_ok=True)
         with open(reg_file, 'w', encoding='utf-8') as f:
             f.write(reg_content)
+        if self.native:
+            config_home = os.environ.get('XDG_CONFIG_HOME', '').strip() or os.path.join(
+                os.path.expanduser('~'), '.config')
+            target = os.path.join(config_home, 'containers', 'registries.conf')
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                backup = target + '.primigenius-backup'
+                if os.path.isfile(target) and not os.path.exists(backup):
+                    shutil.copy2(target, backup)
+                shutil.copyfile(reg_file, target)
+                logger.info('[RuntimeManager] registries.conf written to %s', target)
+            except Exception as exc:
+                logger.warning('[RuntimeManager] Failed to write %s: %s', target, exc)
+            return
 
         win_path = reg_file.replace('\\', '/')
         wsl_path = f'/mnt/{win_path[0].lower()}{win_path[2:]}'
@@ -1345,14 +1408,14 @@ class PodmanManager:
     def _start_wsl_podman_service_locked(self, force=False):
         # Automatic API reconnect must not bypass failed storage discovery.
         # Explicit runtime startup retries discovery through auto_setup().
-        if (getattr(self, '_runtime_selection_error', '') or
+        if not self.native and (getattr(self, '_runtime_selection_error', '') or
                 getattr(self, '_wsl_storage_missing', False)):
             self._set_connection_state('attention')
             return False
         if getattr(self.runtime, 'migration_blocked', False) is True:
             self._set_connection_state('attention')
             return False
-        if getattr(self, '_runtime_provisioning_pending', False):
+        if not self.native and getattr(self, '_runtime_provisioning_pending', False):
             self._set_connection_state('starting')
             return False  # auto_setup owns the import before IPC may start.
         if not force and time.monotonic() < self._service_retry_after:
@@ -1556,19 +1619,33 @@ class PodmanManager:
         return True, 'WSL2 feature enabled but kernel may need reboot'
 
     def get_podman_version(self):
+        if self.native:
+            version = self.runtime.engine_info.get('version')
+            if version:
+                return version
+            result = self._run_podman(['--version'], timeout=10)
+            if result and result.returncode == 0:
+                match = re.search(r'(\d+\.\d+(?:\.\d+)?)', result.stdout or '')
+                if match:
+                    return match.group(1)
+            return None
         try:
             return self.runtime.engine_info.get('version') or self.runtime.manifest()['podman_version']
         except (OSError, ValueError, KeyError):
             return None
 
     def machine_exists(self):
+        if self.native:
+            return self.is_podman_available()
         return self._is_wsl_distro_registered()
 
     def machine_status(self):
-        exists = self._is_wsl_distro_registered()
+        exists = self.machine_exists()
         ready = self.is_engine_ready() if exists else False
         return {'status': 'success', 'machines': [{'Name': self.machine_name, 'Running': ready}] if exists else [],
-                'running': ready, 'count': int(exists), 'source': 'embedded-runtime', 'runtime': self.runtime.status()}
+                'running': ready, 'count': int(exists),
+                'source': 'native-ubuntu' if self.native else 'embedded-runtime',
+                'runtime': self.runtime.status()}
 
     def machine_is_running(self):
         return self.is_engine_ready()
@@ -1576,6 +1653,10 @@ class PodmanManager:
 
 
     def machine_init(self, cpus=2, memory=4096, disk_size=60, name='', skip_wsl_check=False):
+        if self.native:
+            if name and name != self.machine_name:
+                return False, 'Only the system Podman/Docker environment is available on Ubuntu'
+            return self.auto_setup()
         if name and name != self.machine_name:
             return False, 'Only the owned environment can be initialized'
         if not self._prepare_wsl_registration():
@@ -1640,6 +1721,9 @@ class PodmanManager:
         return True, 'Runtime service stopped'
 
     def machine_remove(self, name=''):
+        if self.native:
+            # The engine belongs to the system, not to PrimiGenius.
+            return False, 'Ubuntu uses the system Podman/Docker service; PrimiGenius does not remove it. Use the Runtime cleanup action to clear only PrimiGenius data.'
         if name and name != self.machine_name:
             return False, 'The environment is not owned by this installation'
         self._stop_wsl_podman_service()
@@ -1723,6 +1807,16 @@ class PodmanManager:
                 self._setup_running = False
 
     def _auto_setup_impl(self):
+        if self.native:
+            if not self.is_podman_available():
+                self._set_connection_state('attention')
+                return False, self.runtime.last_error
+            if self.is_engine_ready():
+                self._mark_service_ready()
+                return True, 'Native Podman/Docker engine ready'
+            self._set_connection_state('starting')
+            ok = self._start_wsl_podman_service()
+            return ok, 'Native Podman/Docker engine ready' if ok else self.runtime.last_error
         # Explicit setup retries migration after the reported conflict is fixed;
         # the monitor never repeats a destructive/unsupported migration attempt.
         self.runtime.migration_blocked = False
@@ -1782,10 +1876,9 @@ class PodmanManager:
         with open(config_path, 'w', encoding='utf-8') as f:
             f.write('\n'.join(new_config_parts))
 
-        if self._wsl_service_started:
+        if self.native or self._wsl_service_started:
             self._write_wsl_registries_conf()
-
-            logger.info('[RuntimeManager] Mirror config also written inside WSL')
+            logger.info('[RuntimeManager] Mirror config also written to the engine registries.conf')
 
         logger.info(f'[RuntimeManager] Mirror configuration written to {config_path}')
         return True
@@ -1851,7 +1944,7 @@ class PodmanManager:
 
     def prepare_for_host_suspend(self):
         self._stop_wsl_podman_service()
-        return True, 'Local connection released; WSL workloads preserved'
+        return True, 'Local connection released; container workloads preserved'
 
     def start_api_service(self, timeout=0):
         if self._wsl_service_started:

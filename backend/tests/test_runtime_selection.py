@@ -16,6 +16,7 @@ import runtime_selection as selection
 from podman_manager import PodmanManager
 
 
+@unittest.skipUnless(sys.platform.startswith('win'), 'Windows installer/WSL suite')
 class SelectionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / 'build', prefix='runtime-selection-')

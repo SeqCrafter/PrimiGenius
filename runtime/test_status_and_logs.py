@@ -137,7 +137,7 @@ class StatusAndLogTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop('PRIMIGENIUS_LOG_DIR', None)
                 for turn in range(3):
-                    scope = dict(os=os, APP_INSTALL_DIR=folder, LogJournal=LogJournal, __name__='__main__')
+                    scope = dict(os=os, APP_INSTALL_DIR=folder, APP_DATA_DIR=folder, LogJournal=LogJournal, __name__='__main__')
                     exec(compile(ast.Module(body=[assignment], type_ignores=[]), 'app-log-init', 'exec'), scope)
                     journal = scope['_LOG_JOURNAL']
                     self.assertEqual(journal.read('*'), [])
@@ -154,7 +154,7 @@ class StatusAndLogTests(unittest.TestCase):
         assignment = next(node for node in tree.body if isinstance(node, ast.Assign)
                           and any(isinstance(target, ast.Name) and target.id == '_LOG_JOURNAL' for target in node.targets))
         with tempfile.TemporaryDirectory(dir=ROOT / 'build', prefix='log-import-') as folder:
-            scope = dict(os=os, APP_INSTALL_DIR=folder, LogJournal=LogJournal, __name__='app')
+            scope = dict(os=os, APP_INSTALL_DIR=folder, APP_DATA_DIR=folder, LogJournal=LogJournal, __name__='app')
             with mock.patch.dict(os.environ, {'PRIMIGENIUS_LOG_DIR': folder}):
                 original = LogJournal(str(pathlib.Path(folder) / 'events.sqlite3'))
                 original.append('active', 'R', ['this launch'])

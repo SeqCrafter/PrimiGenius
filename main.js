@@ -2074,8 +2074,10 @@ function getSystemInfo() {
     let memVal = `${Math.round(os.totalmem() / 1024 / 1024 / 1024)} GB`;
 
     try {
-        const wslConfigPath = path.join(os.homedir(), '.wslconfig');
-        if (fs.existsSync(wslConfigPath)) {
+        // .wslconfig only caps the Windows/WSL runtime; Ubuntu uses host resources.
+        const wslConfigPath = process.platform === 'win32'
+            ? path.join(os.homedir(), '.wslconfig') : null;
+        if (wslConfigPath && fs.existsSync(wslConfigPath)) {
             const txt = fs.readFileSync(wslConfigPath, 'utf-8');
             const cpuMatch = txt.match(/processors\s*=\s*(\d+)/i);
             // 捕获数字和可选单位（B/KB/MB/GB/G/M）
@@ -2117,7 +2119,7 @@ function getSystemInfo() {
                     console.log('[DEBUG] Parsed memory =>', memGB, 'GB');
                 }
             }
-        } else {
+        } else if (wslConfigPath) {
             console.log('[DEBUG] .wslconfig not found at:', wslConfigPath);
         }
     } catch (e) {
@@ -2134,11 +2136,12 @@ const editorWindows = new Map(); // sessionKey -> BrowserWindow
 function createWindow() {
     // 使用应用图标（开发环境和打包环境路径不同）
     let winIcon = null;
+    const iconName = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
     const iconCandidates = [
-        path.join(__dirname, 'build', 'icon.ico'),
-        path.join(__dirname, 'build', 'icons', 'icon.ico'),
-        path.join(process.resourcesPath || __dirname, 'icon.ico'),
-        path.join(process.resourcesPath || __dirname, 'build', 'icon.ico')
+        path.join(__dirname, 'build', iconName),
+        path.join(__dirname, 'build', 'icons', iconName),
+        path.join(process.resourcesPath || __dirname, iconName),
+        path.join(process.resourcesPath || __dirname, 'build', iconName)
     ];
     for (const p of iconCandidates) {
         try {
@@ -2506,7 +2509,8 @@ async function prepareRuntimeExit() {
         if (choice.response === 2) return false;
         if (choice.response === 0) {
             if (!runtimeTray) {
-                const iconPath = app.isPackaged ? path.join(process.resourcesPath, 'icon.ico') : path.join(__dirname, 'build', 'icon.ico');
+                const trayIconName = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+                const iconPath = app.isPackaged ? path.join(process.resourcesPath, trayIconName) : path.join(__dirname, 'build', trayIconName);
                 runtimeTray = new Tray(iconPath);
                 runtimeTray.setToolTip('PrimiGenius');
                 runtimeTray.on('double-click', restoreRuntimeWindow);
@@ -2553,11 +2557,14 @@ function cleanupBackendProcess() {
         pyProc.kill();
     } catch (e) {}
 
-    // On Windows, ensure the whole process tree is terminated to release file locks.
+    // Ensure the whole process tree is terminated to release file locks.
     if (process.platform === 'win32' && pid) {
         try {
             execSync(`taskkill /PID ${pid} /T /F`, { stdio: 'ignore', timeout: 5000 });
         } catch (e) {}
+    } else if (pid) {
+        // The backend was spawned detached, so it leads its own process group.
+        try { process.kill(-pid, 'SIGTERM'); } catch (e) {}
     }
 
     pyProc = null;
@@ -2620,21 +2627,24 @@ function createPyProc() {
     const isPackaged = app.isPackaged;
     let script;
 
+    const pythonCommand = process.env.PRIMIGENIUS_PYTHON
+        || (process.platform === 'win32' ? 'python' : 'python3');
     if (isPackaged) {
         const fs = require('fs');
-        const exePath = path.join(process.resourcesPath, 'backend', 'app.exe');
+        const backendName = process.platform === 'win32' ? 'app.exe' : 'app';
+        const exePath = path.join(process.resourcesPath, 'backend', backendName);
         if (fs.existsSync(exePath)) {
             pyProc = spawn(exePath, [], { env: createBackendEnv(), detached: true });
         } else {
             script = path.join(process.resourcesPath, 'app.asar', 'backend', 'app.py');
-            pyProc = spawn('python', [script], {
+            pyProc = spawn(pythonCommand, [script], {
                 env: createBackendEnv(),
                 detached: true
             });
         }
     } else {
         script = path.join(__dirname, 'backend', 'app.py');
-        pyProc = spawn('python', [script], {
+        pyProc = spawn(pythonCommand, [script], {
             env: createBackendEnv(),
             detached: true
         });
@@ -2788,6 +2798,13 @@ function setupPowerLifecycle() {
 
 // ---- Auto-Update: electron-updater (GitHub Releases) ----
 function setupAutoUpdater() {
+    if (process.platform !== 'win32') {
+        // The in-app updater downloads the Windows NSIS installer. Ubuntu
+        // builds are updated by installing a newer .deb/AppImage release,
+        // so do not poll the Windows release channel here.
+        console.log('[UPDATER] In-app update check skipped on this platform.');
+        return;
+    }
     // 日志输出到控制台
     autoUpdater.logger = {
         info: (...args) => console.log('[UPDATER]', ...args),

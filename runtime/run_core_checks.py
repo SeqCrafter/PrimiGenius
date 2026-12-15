@@ -15,7 +15,7 @@ SUITES = ['runtime.test_status_and_logs', 'runtime.test_offline_r', 'runtime.tes
           'backend.tests.test_r_package_installation', 'runtime.test_runtime',
           'runtime.test_core_resources', 'runtime.test_delivery_cache', 'runtime.test_library_compat',
           'backend.tests.test_image_pull_resilience', 'backend.tests.test_wsl_self_recovery',
-          'backend.tests.test_runtime_selection']
+          'backend.tests.test_runtime_selection', 'backend.tests.test_linux_runtime']
 
 
 def main():

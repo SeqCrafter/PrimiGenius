@@ -2,9 +2,11 @@
 
 [English](README.md) | **简体中文**
 
-PrimiGenius 是面向生物信息学分析的 Windows 桌面程序，将命令行工具、R 工具、工作流构建、容器管理和结果查看集中在同一界面中。可用分析功能取决于用户安装的插件。
+PrimiGenius 是面向生物信息学分析的桌面程序（Windows / Ubuntu），将命令行工具、R 工具、工作流构建、容器管理和结果查看集中在同一界面中。可用分析功能取决于用户安装的插件。
 
 [下载安装包](https://github.com/jianbai-design/PrimiGenius/releases) · [反馈问题](https://github.com/jianbai-design/PrimiGenius/issues) · [插件仓库](https://github.com/jianbai-design/PrimiGenius-plugins)
+
+Ubuntu 版（源码运行、.deb/AppImage 打包、系统 Podman/Docker 运行环境）见 [README.ubuntu.md](README.ubuntu.md)。
 
 ![PrimiGenius 功能概览](docs/images/primigenius-overview.zh-CN.svg)
 

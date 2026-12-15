@@ -2,11 +2,13 @@
 import base64
 import pathlib
 import subprocess
+import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
+@unittest.skipUnless(sys.platform.startswith('win'), 'Windows installer/WSL suite')
 class InstallerScopeTests(unittest.TestCase):
     def check(self, inventory, expected):
         source = (ROOT / 'build/installer-process-check.ps1').read_text(encoding='utf-8')
