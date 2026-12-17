@@ -96,3 +96,62 @@ jobs:
           name: primigenius-tauri-ubuntu-amd64
           path: src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: error
+
+  release-v1-2-7:
+    # Single explicitly requested publication. Routine branch pushes never publish.
+    if: ${{ github.repository == 'SeqCrafter/PrimiGenius' && github.ref == 'refs/heads/tauri' && github.event_name == 'push' && github.event.head_commit.message == 'Release PrimiGenius Ubuntu v1.2.7' }}
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: primigenius-release-v1.2.7
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: primigenius-tauri-ubuntu-amd64
+          path: release-assets
+      - name: Publish tested Ubuntu amd64 package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v1.2.7
+          cd release-assets
+          shopt -s nullglob
+          packages=(*.deb)
+          [[ "${#packages[@]}" == 1 ]]
+          deb="${packages[0]}"
+          [[ "$(dpkg-deb -f "$deb" Version)" == "${tag#v}" ]]
+          [[ "$(dpkg-deb -f "$deb" Architecture)" == amd64 ]]
+          asset=primigenius-ubuntu_1.2.7_amd64.deb
+          if [[ "$deb" != "$asset" ]]; then mv -- "$deb" "$asset"; fi
+          sha256sum "$asset" > SHA256SUMS
+
+          # Create a lightweight tag only if absent. On retry, never move an existing tag.
+          tag_ref="repos/$GH_REPO/git/ref/tags/$tag"
+          if ! gh api "$tag_ref" --jq '.object.sha' > tag-sha.txt 2> tag-error.txt; then
+            if ! grep -Fq 'HTTP 404' tag-error.txt; then cat tag-error.txt >&2; exit 1; fi
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --jq '.object.sha' > tag-sha.txt
+          fi
+          if [[ "$(cat tag-sha.txt)" != "$GITHUB_SHA" ]]; then
+            echo "Refusing to publish: $tag points to a different commit." >&2
+            exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Refusing to overwrite an existing release for $tag." >&2
+            exit 1
+          fi
+          cat > release-notes.md <<NOTES
+          Ubuntu 24.04 amd64 Tauri build. The Community navigation column and the embedded web browser are not included. The plugin store and marketplace remain available.
+
+          CI verified the WebKitGTK window, Rust backend startup, and installation and execution of the signed FASTA Toolbox under rootless Podman. This package does not include the offline R image.
+
+          Built from commit $GITHUB_SHA.
+          NOTES
+          gh release create "$tag" "$asset" SHA256SUMS --verify-tag \
+            --title "PrimiGenius v1.2.7 (Ubuntu / Tauri)" --notes-file release-notes.md
+          gh release view "$tag" --json url,tagName,isDraft,assets

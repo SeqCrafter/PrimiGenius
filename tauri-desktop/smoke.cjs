@@ -28,6 +28,14 @@ window.__TAURI__={core:{invoke:async(cmd,{name,args}={})=>{
     throw new Error('Unexpected IPC '+cmd+'/'+name);
 }},event:{listen:async()=>()=>{}},dialog:{open:async()=>[],save:async()=>null}};
 addEventListener('DOMContentLoaded',()=>{
+    const columns = Array.from(document.querySelectorAll('.right-panel > .right-panel-col'));
+    const buttons = columns.map(col => Array.from(col.children, item => item.id));
+    if (!document.querySelector('#menu-community, .right-panel-col-community')
+        && JSON.stringify(buttons) === JSON.stringify([
+            ['menu-plugin-store','menu-marketplace'],
+            ['menu-docker-images','menu-r-packages'],
+            ['menu-install-plugin','lang-menu'],
+        ])) mark('no-community-gap');
     document.querySelector('#menu-plugin-store').click();
     setTimeout(()=>{
         const list=document.querySelector('.plugin-store-list');
@@ -73,6 +81,7 @@ const server=http.createServer((req,res)=>{
         assert.equal(code,0,stderr.slice(-1800));
         if(process.env.PG_SMOKE_DUMP)fs.writeFileSync(process.env.PG_SMOKE_DUMP,html);
         const marks=[...html.matchAll(/<meta name="desktop-smoke" content="([^"]*)"/g)].map(m=>m[1]);
+        assert.ok(marks.includes('no-community-gap'), JSON.stringify(marks));
         assert.ok(marks.includes('registry-invoked')&&marks.includes('store-visible'),JSON.stringify(marks));
         assert.ok(marks.includes('registry-install-invoked'),JSON.stringify(marks));
         assert.ok(marks.includes('conditional-cli-ui'),JSON.stringify(marks));

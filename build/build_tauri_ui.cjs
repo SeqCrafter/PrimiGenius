@@ -15,6 +15,13 @@ fs.cpSync(path.join(shim, 'frames'), output, { recursive: true });
 fs.cpSync(path.join(src, 'vendor'), path.join(output, 'vendor'), { recursive: true });
 for (const name of ['index.html', 'editor.html', 'styles.css', 'special-preview-frame.js', 'vector-geometry-worker.js', 'vector-codecs.js']) {
     let body = fs.readFileSync(path.join(src, name), 'utf8');
+    if (name === 'index.html') {
+        // Remove the entire navigation column so the remaining controls close the gap.
+        // The shared desktop source keeps its original menu in non-Tauri builds.
+        const community = /^\s*<!-- tauri:omit-community:start -->[\s\S]*?<!-- tauri:omit-community:end -->[^\S\n]*\n/m;
+        if (!community.test(body)) throw new Error('Tauri Community menu markers missing');
+        body = body.replace(community, '\n');
+    }
     if (name.endsWith('.html')) {
         body = body.replace(/    <script>\s*\/\/ Mark this as a standalone editor window[\s\S]*?<\/script>\s*/u, '');
         body = body.replace('src="renderer.js"', 'defer src="renderer.js"');

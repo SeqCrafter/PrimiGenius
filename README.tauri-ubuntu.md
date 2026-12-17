@@ -1,6 +1,6 @@
 # PrimiGenius 1.2.7 · Tauri / Ubuntu
 
-目标是保留 **原版界面和业务功能**，而不是用简化壳替换它。构建直接使用原来的 `src/index.html`、CSS、主渲染器、插件商店、自由市场、社区、工作流、CLI/R 表单和预览模块。只取消通用内置浏览器，外部链接与 GitHub 授权交给系统浏览器。
+目标是保留 **原版界面和业务功能**，而不是用简化壳替换它。构建直接使用原来的 `src/index.html`、CSS、主渲染器、插件商店、自由市场、工作流、CLI/R 表单和预览模块。Ubuntu 导航不再显示 Community（社区交流）一栏；通用内置浏览器不打包，外部链接与 GitHub 授权交给系统浏览器。
 
 Ubuntu 使用系统 WebKitGTK、Rust 后端和 rootless Podman，不打包 Electron、Chromium、WSL 或 Windows 安装程序。原版依赖 Node 的部分（插件下载校验、GitHub 自由市场、文件预览 worker）暂由 Ubuntu 系统 Node.js 的本地子进程承担；不捆绑 Node 或浏览器。它只接收带随机会话凭据的本地请求，不开放通用执行命令，GitHub 凭据用桌面 Secret Service 保存。
 
