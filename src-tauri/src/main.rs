@@ -20,7 +20,7 @@ fn data_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 fn local_ui(url: &url::Url) -> bool {
     (url.scheme() == "tauri" && url.host_str() == Some("localhost")
         || url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
-        && matches!(url.path(), "/" | "/index.html" | "/editor.html")
+        && matches!(url.path(), "" | "/" | "/index.html" | "/editor.html")
 }
 fn allowed_navigation(url: &url::Url) -> bool {
     local_ui(url)
@@ -89,7 +89,14 @@ async fn ensure_backend(app: &AppHandle, state: &Session) -> Result<(u16, String
 #[tauri::command]
 async fn desktop_session(window: WebviewWindow, app: AppHandle, state: State<'_, Session>) -> Result<Value, String> {
     trusted(&window)?;
-    let (port, token) = ensure_backend(&app, &state).await?;
+    let backend = ensure_backend(&app, &state).await;
+    if window.label() == "main" && gui_smoke_enabled() {
+        match &backend {
+            Ok(_) => eprintln!("PG_GUI_BACKEND_READY"),
+            Err(error) => eprintln!("PG_GUI_BACKEND_ERROR: {error}"),
+        }
+    }
+    let (port, token) = backend?;
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     Ok(json!({"port":port,"token":token,"home":home}))
 }
@@ -231,6 +238,10 @@ async fn editor_close(window:WebviewWindow)->Result<(),String>{
     window.destroy().map_err(|e|e.to_string())
 }
 
+fn gui_smoke_enabled() -> bool {
+    std::env::var_os("PRIMIGENIUS_GUI_SMOKE").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 fn main() {
     let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30)).build().expect("local HTTP client");
@@ -238,9 +249,21 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Session { backend: Mutex::new(None), host: Mutex::new(None), editors: Default::default(), http })
         .setup(|app| {
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("PrimiGenius").inner_size(1280.0, 820.0)
-                .on_navigation(allowed_navigation).on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny).build()?;
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("PrimiGenius").inner_size(1280.0, 820.0).visible(false)
+                .on_navigation(|url| {
+                    let allowed = allowed_navigation(url);
+                    if gui_smoke_enabled() {
+                        eprintln!("PG_GUI_NAVIGATION allowed={allowed} scheme={} host={:?} path={}", url.scheme(), url.host_str(), url.path());
+                    }
+                    allowed
+                })
+                .on_page_load(|_, payload| {
+                    if gui_smoke_enabled() { eprintln!("PG_GUI_PAGE_LOAD path={}", payload.url().path()); }
+                })
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny).build()?;
+            window.show()?;
+            if gui_smoke_enabled() { eprintln!("PG_GUI_WINDOW_SHOWN"); }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![external_link, desktop_session, desktop_open_path, original_host, editor_create, editor_initial, editor_update, editor_lang, editor_close])

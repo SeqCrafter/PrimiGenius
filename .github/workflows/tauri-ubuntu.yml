@@ -18,7 +18,7 @@ jobs:
       - name: Linux desktop build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev xvfb xdotool podman librsvg2-bin libsecret-tools poppler-utils
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev xvfb xdotool x11-utils openbox dbus-daemon podman librsvg2-bin libsecret-tools poppler-utils
       - name: Test desktop and Rust contracts
         run: |
           node --test tauri-desktop/*.test.cjs
@@ -28,26 +28,51 @@ jobs:
           cargo test --locked --manifest-path backend-rs/Cargo.toml
           cargo test --locked --manifest-path backend-rs/Cargo.toml podman_unix_http_roundtrip -- --ignored
       - name: Build Debian package
+        id: package
         run: npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --bundles deb -- --locked
       - name: Launch packaged WebKitGTK window
         run: |
           deb="$(find src-tauri/target/release/bundle/deb -name '*.deb' -print -quit)"
           dpkg-deb -x "$deb" "$RUNNER_TEMP/primi-deb"
-          xvfb-run -a bash -eu <<'SMOKE'
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" bash -eu <<'SMOKE'
+            export PRIMIGENIUS_GUI_SMOKE=1 GDK_BACKEND=x11 NO_AT_BRIDGE=1
             export PRIMIGENIUS_DATA_DIR
             PRIMIGENIUS_DATA_DIR="$(mktemp -d)"
-            "$RUNNER_TEMP/primi-deb/usr/bin/primigenius-ubuntu" > "$RUNNER_TEMP/primi-gui.log" 2>&1 &
+            log="$RUNNER_TEMP/primi-gui.log"
+            openbox >"$RUNNER_TEMP/primi-window-manager.log" 2>&1 &
+            wm_pid=$!
+            "$RUNNER_TEMP/primi-deb/usr/bin/primigenius-ubuntu" >"$log" 2>&1 &
             app_pid=$!
-            trap 'kill "$app_pid" 2>/dev/null || true; cat "$RUNNER_TEMP/primi-gui.log"' EXIT
-            timeout 25s xdotool search --sync --onlyvisible --name "^PrimiGenius$"
-            for try in {1..20}; do
-              if pgrep -P "$app_pid" -f "/backend/app" >/dev/null; then exit 0; fi
+            cleanup() {
+              result=$?
+              if (( result != 0 )); then
+                xwininfo -root -tree || true
+                ps -o pid,ppid,stat,comm -p "$app_pid" --ppid "$app_pid" || true
+              fi
+              kill "$app_pid" "$wm_pid" 2>/dev/null || true
+              cat "$log" "$RUNNER_TEMP/primi-window-manager.log"
+            }
+            trap cleanup EXIT
+            for try in {1..50}; do
+              if ! kill -0 "$app_pid" 2>/dev/null; then
+                echo "Packaged application exited before startup" >&2
+                exit 1
+              fi
+              if grep -qx 'PG_GUI_BACKEND_READY' "$log"; then
+                while IFS= read -r window_id; do
+                  if xwininfo -id "$window_id" | grep -Fq 'Map State: IsViewable'; then
+                    echo "Packaged application window is mapped and renderer started the backend"
+                    exit 0
+                  fi
+                done < <(xdotool search --onlyvisible --pid "$app_pid" 2>/dev/null || true)
+              fi
               sleep 1
             done
-            echo "Renderer did not start the packaged backend" >&2
+            echo "Did not observe both a visible application window and a renderer-to-backend handshake" >&2
             exit 1
           SMOKE
       - name: Install and run signed FASTA Toolbox on rootless Podman
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: |
           backend="$(find "$RUNNER_TEMP/primi-deb/usr/lib" -path '*/backend/app' -print -quit)"
           host="$(find "$RUNNER_TEMP/primi-deb/usr/lib" -path '*/compat/host.cjs' -print -quit)"
