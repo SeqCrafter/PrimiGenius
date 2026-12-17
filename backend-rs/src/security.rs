@@ -167,7 +167,7 @@ pub async fn guard_runtime_and_headers(
             Method::POST | Method::PUT | Method::DELETE | Method::PATCH
         )
         && !valid_token
-        && (!origin.is_empty() || !sec_fetch_site.is_empty() || has_sec_fetch_mode)
+        && (cfg!(target_os = "linux") || !origin.is_empty() || !sec_fetch_site.is_empty() || has_sec_fetch_mode)
     {
         return json_error(StatusCode::FORBIDDEN, "Desktop session token required");
     }

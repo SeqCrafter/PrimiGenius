@@ -56,3 +56,8 @@ AGENTS.md
 .aws/
 .idea/
 .vscode/
+
+# Tauri bundle staging
+/src-tauri/target/
+/src-tauri/resources/
+/src-tauri/gen/

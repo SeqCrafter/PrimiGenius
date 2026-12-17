@@ -447,9 +447,7 @@ impl PodmanManager {
     }
 
     pub fn run_wsl(&self, cmd_str: &str, timeout: Duration) -> Option<CmdResult> {
-        if !cfg!(windows) {
-            return None;
-        }
+        if !cfg!(windows) { return None; }
         let dname = self.wsl_distro_name();
         run_hidden_command(
             "wsl",
@@ -459,6 +457,7 @@ impl PodmanManager {
     }
 
     pub fn run_podman(&self, args: &[&str], timeout: Duration) -> Option<CmdResult> {
+        if cfg!(target_os = "linux") { return run_hidden_command("podman", args, timeout); }
         let dname = self.wsl_distro_name();
         let mut full = vec!["-d", dname.as_str(), "-u", "root", "--exec", "podman"];
         full.extend_from_slice(args);
@@ -630,6 +629,7 @@ impl PodmanManager {
     }
 
     async fn start_wsl_podman_service_locked(&self, force: bool) -> bool {
+        if cfg!(target_os = "linux") { return self.run_engine_ping().await; }
         if !self.runtime_selection_error.lock().unwrap().is_empty()
             || self.wsl_storage_missing.load(Ordering::SeqCst)
         {
@@ -901,6 +901,10 @@ impl PodmanManager {
     }
 
     async fn auto_setup_impl(self: &Arc<Self>) -> (bool, String) {
+        if cfg!(target_os = "linux") {
+            let ok = self.run_engine_ping().await;
+            return (ok, if ok { "System Podman is ready".into() } else { self.runtime_last_error() });
+        }
         self.runtime.migration_blocked.store(false, Ordering::SeqCst);
         if !self.is_podman_available() {
             self.set_connection_state("attention");

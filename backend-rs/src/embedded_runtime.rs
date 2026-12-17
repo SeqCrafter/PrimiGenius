@@ -88,7 +88,21 @@ impl EmbeddedRuntime {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn native_socket() -> std::path::PathBuf {
+        if let Some(path) = std::env::var_os("PRIMIGENIUS_CONTAINER_SOCKET").map(std::path::PathBuf::from).filter(|p| p.is_absolute()) {
+            return path;
+        }
+        std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute()).unwrap_or_else(|| std::path::PathBuf::from("/run/user").join(rust_effective_uid()))
+            .join("podman/podman.sock")
+    }
+
     pub fn client(&self) -> OwnedEngineClient {
+        #[cfg(target_os = "linux")]
+        return OwnedEngineClient::with_unix_socket(Self::native_socket(), &self.identity);
+        #[cfg(not(target_os = "linux"))]
+
         if self.use_external_bridge {
             OwnedEngineClient::new(&self.pipe, &self.identity)
         } else {
@@ -160,6 +174,10 @@ impl EmbeddedRuntime {
     }
 
     pub fn available(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return Self::native_socket().exists();
+        #[cfg(not(target_os = "linux"))]
+
         match self.validate() {
             Ok(_) => true,
             Err(e) => {
@@ -184,6 +202,19 @@ impl EmbeddedRuntime {
     }
 
     pub async fn ping(&self, timeout: Duration) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            match self.client().system_version(timeout).await {
+                Ok(data) => {
+                    *self.engine_info.lock().unwrap() = json!({"version":data.get("Version").or_else(||data.get("version")).cloned().unwrap_or_default()});
+                    self.last_error.lock().unwrap().clear();
+                    return true;
+                }
+                Err(e) => { *self.last_error.lock().unwrap() = e; return false; }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         if self.bridge_has_exited() {
             *self.last_error.lock().unwrap() =
                 "Runtime bridge exited; see runtime-bridge.log".to_string();
@@ -221,6 +252,7 @@ impl EmbeddedRuntime {
                 false
             }
         }
+        }
     }
 
     pub fn stop_bridge(&self) {
@@ -237,6 +269,7 @@ impl EmbeddedRuntime {
     }
 
     pub async fn stop(&self) {
+        if cfg!(target_os = "linux") { return; }
         if self.ping(RUNTIME_PROBE_TIMEOUT).await {
             let client = self.client();
             if let Err(e) = client.shutdown_engine(Duration::from_secs(3)).await {
@@ -435,13 +468,19 @@ impl EmbeddedRuntime {
             .to_string();
         json!({
             "state": state,
-            "transport": if self.use_external_bridge { "npipe-stdio-unix" } else { "stdio-yamux-unix" },
+            "transport": if cfg!(target_os = "linux") { "unix-socket" } else if self.use_external_bridge { "npipe-stdio-unix" } else { "stdio-yamux-unix" },
             "storage_missing": wsl_storage_missing,
-            "engine": "primigenius-libpod",
+            "engine": if cfg!(target_os = "linux") { "system-podman" } else { "primigenius-libpod" },
             "engine_version": eng_ver,
             "engine_ready": state == "ready",
             "last_error": last_err,
             "next_retry_seconds": retry_after_secs.max(0.0),
         })
     }
+}
+
+#[cfg(target_os = "linux")]
+fn rust_effective_uid() -> String {
+    // Linux exposes the process UID without running an external command.
+    std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("Uid:")).and_then(|l| l.split_whitespace().nth(2)).filter(|x| x.bytes().all(|b| b.is_ascii_digit())).map(str::to_owned)).unwrap_or_else(|| "unavailable".into())
 }

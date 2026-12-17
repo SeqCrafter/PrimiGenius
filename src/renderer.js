@@ -2540,10 +2540,6 @@ const _menuDocker = document.getElementById('menu-docker-images');
 if (_menuDocker) _menuDocker.onclick = () => openDockerImagesTab();
 const _menuRPkgs = document.getElementById('menu-r-packages');
 if (_menuRPkgs) _menuRPkgs.onclick = () => openRPackagesTab();
-const _menuOnlineSearch = document.getElementById('menu-online-search');
-if (_menuOnlineSearch) _menuOnlineSearch.onclick = () => {
-    if (typeof window.openBrowserTab === 'function') window.openBrowserTab();
-};
 
 // ==========================================
 // 2. 日志系统
@@ -3250,21 +3246,6 @@ ipcRenderer.on('sys-log', (_event, msg) => {
         return;
     }
     archiveSystemLog('Desktop', text);
-});
-
-// ---- Handle webview new-tab requests from main process ----
-ipcRenderer.on('webview-new-tab', (event, url) => {
-    // Find the active browser tab and add a new inner tab
-    const browserTab = Object.values(tabs).find(t => t.type === 'browser' && t.addInnerTab);
-    if (browserTab) {
-        switchTab(browserTab.id);
-        browserTab.addInnerTab(url);
-    } else {
-        // No browser tab open yet; open one with this URL
-        if (typeof window.openBrowserTab === 'function') {
-            window.openBrowserTab(url);
-        }
-    }
 });
 
 // ---- Auto-Update Progress UI ----
@@ -11204,21 +11185,6 @@ function _bootstrapStandaloneEditor(filename, svgText, sessionKey, sourcePath = 
 
         menu.appendChild(Object.assign(document.createElement('div'), { className: 'global-ctx-sep' }));
 
-        // 打开浏览器
-        const browserItem = document.createElement('div');
-        browserItem.className = 'global-ctx-item';
-        browserItem.innerHTML = `<i class="fas fa-globe"></i> ${zh ? '打开浏览器' : 'Open Browser'}`;
-        browserItem.onclick = () => {
-            openBrowserTab();
-            hideGlobalCtx();
-            // Reset right-click state
-            const menuLinux = document.getElementById('menu-linux');
-            const menuR = document.getElementById('menu-r');
-            if (menuLinux) menuLinux._isRightClickedOpen = false;
-            if (menuR) menuR._isRightClickedOpen = false;
-        };
-        menu.appendChild(browserItem);
-
         // 如果有选中文字，添加"访问"选项
         if (selectedText.length > 0) {
             menu.appendChild(Object.assign(document.createElement('div'), { className: 'global-ctx-sep' }));
@@ -11236,7 +11202,7 @@ function _bootstrapStandaloneEditor(filename, svgText, sessionKey, sourcePath = 
                 } else {
                     url = 'https://www.bing.com/search?q=' + encodeURIComponent(selectedText);
                 }
-                openBrowserTab(url);
+                require("electron").shell.openExternal(url).catch(console.warn);
                 hideGlobalCtx();
             };
             menu.appendChild(visitItem);
@@ -11255,18 +11221,4 @@ function _bootstrapStandaloneEditor(filename, svgText, sessionKey, sourcePath = 
         _globalCtxEl = menu;
     });
 
-    // --- 内置浏览器标签页（按需延迟加载） ---
-    let _innerBrowserMod = null;
-    function openBrowserTab(initialUrl) {
-        if (!_innerBrowserMod) _innerBrowserMod = require('./inner-browser');
-        return _innerBrowserMod.openBrowserTab(initialUrl, {
-            getLang: () => (typeof currentLang !== 'undefined' ? currentLang : 'zh'),
-            tabs,
-            createTabFrame,
-            showConfirm: _showInlineConfirm,
-            escapeHtml,
-        });
-    }
-    // 暴露给外部调用
-    window.openBrowserTab = openBrowserTab;
 })();

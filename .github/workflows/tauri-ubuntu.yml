@@ -1,0 +1,40 @@
+name: Tauri Ubuntu preview
+on:
+  push:
+    branches: [tauri]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Linux desktop build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Test desktop and Rust contracts
+        run: |
+          node --test ubuntu-ui/*.test.mjs
+          node --check ubuntu-ui/main.mjs
+          cargo test --locked --manifest-path backend-rs/Cargo.toml
+          cargo test --locked --manifest-path backend-rs/Cargo.toml podman_unix_http_roundtrip -- --ignored
+      - name: Build Debian package
+        run: npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --bundles deb -- --locked
+      - name: Check contents and upload preview artifact
+        run: |
+          deb="$(find src-tauri/target/release/bundle/deb -name '*.deb' -print -quit)"
+          test -n "$deb"
+          dpkg-deb -c "$deb" > /tmp/primigenius-package.txt
+          grep -q '/backend/app$' /tmp/primigenius-package.txt
+          if grep -Ei 'electron|chromium|wsl[.]|inner-browser|primigenius-bridge|app[.]exe' /tmp/primigenius-package.txt; then exit 1; fi
+          dpkg-deb -f "$deb" Depends
+      - uses: actions/upload-artifact@v4
+        with:
+          name: primigenius-tauri-ubuntu-amd64
+          path: src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error

@@ -1,0 +1,22 @@
+[package]
+name = "primigenius-ubuntu"
+version = "1.2.7"
+edition = "2021"
+build = "build.rs"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = "2"
+tauri-plugin-dialog = "2"
+serde_json = "1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["process", "io-util", "time", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+strip = true

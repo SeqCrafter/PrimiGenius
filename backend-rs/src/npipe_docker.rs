@@ -528,6 +528,8 @@ pub struct OwnedEngineClient {
     pub owner: String,
     pub api_version: String,
     pub bridge: Option<Arc<DirectBridgeSlot>>,
+    #[cfg(target_os = "linux")]
+    unix_socket: Option<std::path::PathBuf>,
 }
 
 impl OwnedEngineClient {
@@ -538,6 +540,8 @@ impl OwnedEngineClient {
             owner: owner.to_string(),
             api_version: "v1.41".to_string(),
             bridge: None,
+            #[cfg(target_os = "linux")]
+            unix_socket: None,
         }
     }
 
@@ -548,7 +552,23 @@ impl OwnedEngineClient {
             owner: owner.to_string(),
             api_version: "v1.41".to_string(),
             bridge: Some(bridge),
+            #[cfg(target_os = "linux")]
+            unix_socket: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_unix_socket(path: std::path::PathBuf, owner: &str) -> Self {
+        let mut client = Self::new("", owner);
+        client.unix_socket = Some(path);
+        client.api_version = "v1.40".into();
+        client
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn connect_unix(path: &std::path::Path) -> Result<tokio::net::UnixStream, String> {
+        tokio::net::UnixStream::connect(path).await.map_err(|e|
+            format!("Could not connect to rootless Podman at {}: {e}", path.display()))
     }
 
     fn vpath(&self, rel: &str) -> String {
@@ -563,6 +583,15 @@ impl OwnedEngineClient {
         body: Option<(Bytes, &str)>,
         timeout: Duration,
     ) -> Result<(StatusCode, Bytes), String> {
+        #[cfg(target_os = "linux")]
+        if let Some(path) = &self.unix_socket {
+            return tokio::time::timeout(timeout, async {
+                let stream = Self::connect_unix(path).await?;
+                let mut sender = open_http1_over(stream, "Unix socket").await?;
+                let (status, data, _) = send_on_npipe_sender(&mut sender, method, path_and_query, body).await?;
+                Ok((status, data))
+            }).await.map_err(|_| format!("Podman request timed out: {path_and_query}"))?;
+        }
         if let Some(slot) = &self.bridge {
             let bridge = slot
                 .get()
@@ -624,6 +653,13 @@ impl OwnedEngineClient {
         ),
         String,
     > {
+        #[cfg(target_os = "linux")]
+        if let Some(path) = &self.unix_socket {
+            return tokio::time::timeout(connect_timeout, async {
+                let stream = Self::connect_unix(path).await?;
+                send_stream_over(stream, "Unix socket", method, path_and_query, body).await
+            }).await.map_err(|_| format!("Podman stream connect timed out: {path_and_query}"))?;
+        }
         if let Some(slot) = &self.bridge {
             let bridge = slot
                 .get()
@@ -678,6 +714,8 @@ impl OwnedEngineClient {
             labels.insert("primigenius.owner".into(), Value::String(self.owner.clone()));
             obj.insert("Labels".into(), Value::Object(labels));
 
+            #[cfg(target_os = "linux")]
+            if self.unix_socket.is_some() { return payload; }
             if let Some(hc) = obj.get_mut("HostConfig").and_then(Value::as_object_mut) {
                 if let Some(mounts) = hc.get_mut("Mounts").and_then(Value::as_array_mut) {
                     for m in mounts {
@@ -1346,6 +1384,13 @@ impl OwnedEngineClient {
         timeout: Duration,
     ) -> Result<Value, String> {
         let path = self.vpath("images/load");
+        #[cfg(target_os = "linux")]
+        if let Some(socket) = &self.unix_socket {
+            return tokio::time::timeout(timeout, async {
+                let stream = Self::connect_unix(socket).await?;
+                load_image_over(stream, "Unix socket", &path, reader).await
+            }).await.map_err(|_| "Podman image load timed out".to_string())?;
+        }
         if let Some(slot) = &self.bridge {
             let bridge = slot
                 .get()
@@ -1451,5 +1496,43 @@ impl OwnedEngineClient {
             return Err(format!("Build image failed ({}): {}", status, text.trim()));
         }
         Ok(lines)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod unix_transport_tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    #[ignore = "requires permission to bind a local Unix socket; exercised separately in Ubuntu CI"]
+    async fn podman_unix_http_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("podman.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            hyper::server::conn::http1::Builder::new().serve_connection(
+                TokioIo::new(stream),
+                hyper::service::service_fn(|req| async move {
+                    assert_eq!(req.uri().path(), "/v1.40/version");
+                    Ok::<_, Infallible>(hyper::Response::new(Full::new(Bytes::from_static(br#"{"Version":"5.0"}"#))))
+                })
+            ).await.unwrap();
+        });
+        let client = OwnedEngineClient::with_unix_socket(path, "test");
+        assert_eq!(client.system_version(Duration::from_secs(2)).await.unwrap()["Version"], "5.0");
+        server.abort();
+    }
+
+    #[test]
+    fn podman_unix_preserves_paths_and_owner() {
+        let client = OwnedEngineClient::with_unix_socket("/tmp/podman.sock".into(), "test");
+        let source = "/tmp/中文 文件";
+        let body = client.prepare_create_payload(serde_json::json!({
+            "HostConfig":{"Mounts":[{"Type":"bind","Source":source,"Target":"/data"}]}
+        }));
+        assert_eq!(body["Labels"]["primigenius.owner"], "test");
+        assert_eq!(body["HostConfig"]["Mounts"][0]["Source"], source);
     }
 }

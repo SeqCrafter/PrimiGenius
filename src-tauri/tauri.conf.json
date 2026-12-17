@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PrimiGenius Ubuntu",
+  "version": "1.2.7",
+  "identifier": "com.primigenius.ubuntu",
+  "build": { "frontendDist": "../ubuntu-ui", "beforeBuildCommand": "bash build/prepare_tauri_backend.sh" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{ "label": "main", "title": "PrimiGenius Ubuntu", "width": 1120, "height": 760 }],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb"],
+    "icon": ["icons/icon.png"],
+    "resources": { "resources/backend/app": "backend/app" },
+    "linux": { "deb": { "depends": ["podman", "xdg-utils"] } }
+  }
+}

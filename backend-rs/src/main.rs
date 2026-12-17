@@ -465,7 +465,8 @@ async fn async_main() {
                     .docker_events_tx
                     .send(serde_json::json!({ "Type": "container", "Action": "resync" }).to_string());
             });
-            startup_state.offline_r.start();
+            if cfg!(windows) { startup_state.offline_r.start(); }
+            if !cfg!(windows) { return; }
             let journal = Arc::clone(&startup_state.log_journal);
             let _ = startup_state
                 .wsl_rlibs_accel
@@ -1490,7 +1491,7 @@ mod tests {
         )
         .await;
         assert_eq!(rs["status"], "success");
-        assert!(rs["runtime"]["engine"].as_str() == Some("primigenius-libpod"));
+        assert_eq!(rs["runtime"]["engine"], if cfg!(target_os = "linux") { "system-podman" } else { "primigenius-libpod" });
 
         let chk = json_body(
             app.oneshot(

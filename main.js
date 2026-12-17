@@ -2345,7 +2345,7 @@ function createWindow() {
         webPreferences: {
             nodeIntegration: true,
             contextIsolation: false, // 允许前端直接使用 ipcRenderer
-            webviewTag: true // 允许内置浏览器使用 webview 标签
+            webviewTag: false
         }
     });
     mainWindow.on('close', event => {
@@ -4109,22 +4109,7 @@ app.whenReady().then(async () => {
         app.quit();
     });
 
-    // ---- 拦截 webview 内所有新窗口弹出（如 B 站、爱奇艺等） ----
-    // 对所有 webview 的 guest webContents 设置 setWindowOpenHandler，阻止弹窗
-    app.on('web-contents-created', (event, contents) => {
-        // 只拦截 webview 类型的 guest webContents
-        if (contents.getType() === 'webview') {
-            contents.setWindowOpenHandler(({ url }) => {
-                // Send URL to renderer to open in a new inner browser tab
-                if (url && url !== 'about:blank' && /^https?:\/\//i.test(url)) {
-                    if (mainWindow && mainWindow.webContents) {
-                        mainWindow.webContents.send('webview-new-tab', url);
-                    }
-                }
-                return { action: 'deny' };
-            });
-        }
-    });
+
 });
 
 app.on('before-quit', event => {
