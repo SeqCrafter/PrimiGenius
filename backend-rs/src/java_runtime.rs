@@ -84,7 +84,10 @@ impl JavaRuntimeManager {
                 break;
             }
         }
-        if !digits.is_empty() && self.runtimes.contains_key(&digits) {
+        if !digits.is_empty()
+            && (self.runtimes.contains_key(&digits)
+                || cfg!(target_os = "linux") && digits.parse::<u16>().is_ok_and(|n| (8..=99).contains(&n)))
+        {
             return digits;
         }
         DEFAULT_JAVA_VERSION.to_string()
@@ -98,6 +101,33 @@ impl JavaRuntimeManager {
             .cloned()
             .unwrap_or_else(|| self.runtimes.get(DEFAULT_JAVA_VERSION).unwrap().clone());
         (v, spec)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_java(&self, version: Option<&str>) -> Option<PathBuf> {
+        use std::time::Duration;
+        let required = self.normalize_version(version);
+        let minimum = required.parse::<u16>().ok()?;
+        let mut candidates = Vec::new();
+        for key in [format!("PRIMIGENIUS_JAVA_HOME_{required}"), "JAVA_HOME".into()] {
+            if let Some(home) = std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute()) {
+                candidates.push(home.join("bin/java"));
+            }
+        }
+        candidates.push(PathBuf::from("/usr/bin/java"));
+        if let Ok(homes) = fs::read_dir("/usr/lib/jvm") {
+            let mut paths: Vec<_> = homes.flatten().map(|d| d.path().join("bin/java")).collect();
+            paths.sort();
+            candidates.extend(paths);
+        }
+        for exe in candidates {
+            let Ok(exe) = exe.canonicalize() else { continue; };
+            if !exe.is_file() { continue; }
+            let Some(result) = crate::podman_manager::run_hidden_command(exe.to_str()?, &["-version"], Duration::from_secs(3)) else { continue; };
+            let major = java_major(&result.stderr).or_else(|| java_major(&result.stdout));
+            if result.code == 0 && major.is_some_and(|n| n >= minimum) { return Some(exe); }
+        }
+        None
     }
 
     pub fn java_home_path(&self, version: Option<&str>) -> PathBuf {
@@ -150,6 +180,21 @@ impl JavaRuntimeManager {
     }
 
     pub fn ensure_environment(&self, version: Option<&str>) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let ok = self.linux_java(version).is_some();
+            if !ok {
+                let major = self.normalize_version(version);
+                (self.log_fn)(&format!("[ERROR] Install Java {major} or newer, or set PRIMIGENIUS_JAVA_HOME_{major}. No Windows JRE is installed on Linux."));
+            }
+            return ok;
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.ensure_embedded_environment(version)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn ensure_embedded_environment(&self, version: Option<&str>) -> bool {
         let (ver, spec) = self.runtime_spec(version);
         let target_dir = spec.dir.clone();
         let target_java = self.java_exe_path(Some(&ver), false);
@@ -236,16 +281,25 @@ impl JavaRuntimeManager {
     }
 
     pub fn get_java_home(&self, version: Option<&str>) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        return self.linux_java(version)?.parent()?.parent().map(Path::to_path_buf);
+        #[cfg(not(target_os = "linux"))]
+        {
         let home = self.java_home_path(version);
         if home.is_dir() {
             Some(home)
         } else {
             None
         }
+        }
     }
 
-    pub fn get_java_exe(&self, gui: bool, version: Option<&str>) -> Option<PathBuf> {
-        if gui {
+    pub fn get_java_exe(&self, _gui: bool, version: Option<&str>) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        return self.linux_java(version);
+        #[cfg(not(target_os = "linux"))]
+        {
+        if _gui {
             let javaw = self.java_exe_path(version, true);
             if javaw.is_file() {
                 return Some(javaw);
@@ -256,6 +310,7 @@ impl JavaRuntimeManager {
             Some(java)
         } else {
             None
+        }
         }
     }
 
@@ -276,6 +331,23 @@ impl JavaRuntimeManager {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn java_major(report: &str) -> Option<u16> {
+    let version = report.lines().find_map(|line| line.split_once("version \"").map(|(_, v)|v))?;
+    let version = version.split('"').next()?;
+    let version = version.strip_prefix("1.").unwrap_or(version);
+    version.split(|c:char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn parses_legacy_and_modern_java_versions() {
+    assert_eq!(java_major("java version \"1.8.0_392\""), Some(8));
+    assert_eq!(java_major("openjdk version \"21.0.9\" 2026-10-20"), Some(21));
+    assert_eq!(java_major("not a java banner"), None);
+}
+
+#[cfg(not(target_os = "linux"))]
 fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {

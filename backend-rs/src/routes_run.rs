@@ -786,6 +786,16 @@ pub fn terminate_native_pid(pid: u32) {
         let pid_s = pid.to_string();
         let _ = run_hidden_command("taskkill", &["/PID", &pid_s, "/T", "/F"], Duration::from_secs(10));
     }
+    #[cfg(target_os = "linux")]
+    if pid > 1 {
+        let owned = fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+            .and_then(|v| v.rsplit_once(')').and_then(|(_,fields)| fields.split_whitespace().nth(1)?.parse::<u32>().ok()))
+            == Some(std::process::id());
+        if owned {
+            let target=pid.to_string();
+            let _=run_hidden_command("/bin/kill", &["-TERM", &target], Duration::from_secs(3));
+        }
+    }
 }
 
 // ---- Image pull & auto-build helpers ----
@@ -1839,7 +1849,8 @@ fn run_native_gui_plugin(state: &Arc<AppState>, cfg: &Value) -> Value {
             if !state.java_runtime.ensure_environment(Some(&java_ver)) {
                 return json!({
                     "status": "error",
-                    "message": format!("Java runtime setup failed: embedded {} is missing or could not be extracted", java_label)
+                    "message": if cfg!(target_os = "linux") { format!("Install system {} or newer, or configure PRIMIGENIUS_JAVA_HOME_{}", java_label, java_ver) }
+                        else { format!("Java runtime setup failed: embedded {} is missing or could not be extracted", java_label) }
                 });
             }
             java_exe = state.java_runtime.get_java_exe(true, Some(&java_ver));
@@ -1889,7 +1900,11 @@ fn run_native_gui_plugin(state: &Arc<AppState>, cfg: &Value) -> Value {
         let java_dir = state.paths.app_install_dir.join("java");
         let _ = fs::create_dir_all(&java_dir);
         let log_file = java_dir.join("gui_stderr.log");
-        let mut user_home = resolve_windows_gui_home(&state.paths.app_install_dir);
+        let mut user_home = if cfg!(target_os = "linux") {
+            std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| java_dir.clone())
+        } else {
+            resolve_windows_gui_home(&state.paths.app_install_dir)
+        };
         if !user_home.is_dir() {
             user_home = std::env::var("USERPROFILE")
                 .map(PathBuf::from)
@@ -1918,12 +1933,13 @@ fn run_native_gui_plugin(state: &Arc<AppState>, cfg: &Value) -> Value {
         if let Some(ref jh) = java_home {
             cmd.env("JAVA_HOME", jh);
             let old_path = std::env::var("PATH").unwrap_or_default();
-            cmd.env("PATH", format!("{};{}", jh.join("bin").display(), old_path));
+            cmd.env("PATH", format!("{}{}{}", jh.join("bin").display(), if cfg!(windows) { ";" } else { ":" }, old_path));
         }
         if uh_str.len() >= 2 && uh_str.as_bytes()[1] == b':' {
             cmd.env("HOMEDRIVE", &uh_str[..2]);
             cmd.env("HOMEPATH", &uh_str[2..]);
         }
+        #[cfg(windows)]
         for key in [
             "DISPLAY",
             "WAYLAND_DISPLAY",
@@ -1972,8 +1988,8 @@ fn run_native_gui_plugin(state: &Arc<AppState>, cfg: &Value) -> Value {
         }
     }
 
-    let launch_cmd_str = cfg
-        .get("launch_command")
+    let launch_cmd_str = (if cfg!(target_os = "linux") { cfg.get("launch_command_linux") } else { None })
+        .or_else(|| cfg.get("launch_command"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
@@ -2022,6 +2038,10 @@ fn run_native_gui_plugin(state: &Arc<AppState>, cfg: &Value) -> Value {
             .map(|s| matches!(s.to_ascii_lowercase().as_str(), "bat" | "cmd"))
             .unwrap_or(false);
 
+        if cfg!(target_os = "linux") && (is_bat || cmd_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))) {
+            return json!({"status":"error","message":"This plugin only provides a Windows launcher. Install its Linux build or provide launch_command_linux."});
+        }
+
         let mut cmd = if cfg!(windows) && is_bat {
             let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
             let mut c = std::process::Command::new(comspec);
@@ -2036,7 +2056,7 @@ fn run_native_gui_plugin(state: &Arc<AppState>, cfg: &Value) -> Value {
         if let Some(ref jh) = java_home {
             cmd.env("JAVA_HOME", jh);
             let old_path = std::env::var("PATH").unwrap_or_default();
-            cmd.env("PATH", format!("{};{}", jh.join("bin").display(), old_path));
+            cmd.env("PATH", format!("{}{}{}", jh.join("bin").display(), if cfg!(windows) { ";" } else { ":" }, old_path));
         }
         let log_file = state.paths.app_install_dir.join("java").join("gui_stderr.log");
         if let Some(p) = log_file.parent() {
@@ -2101,7 +2121,8 @@ async fn run_native_java_cli_plugin(
         if !state.java_runtime.ensure_environment(Some(&java_ver)) {
             return json!({
                 "status": "error",
-                "message": format!("Java runtime setup failed: embedded {} is missing or could not be extracted", java_label)
+                "message": if cfg!(target_os = "linux") { format!("Install system {} or newer, or configure PRIMIGENIUS_JAVA_HOME_{}", java_label, java_ver) }
+                        else { format!("Java runtime setup failed: embedded {} is missing or could not be extracted", java_label) }
             });
         }
         java_exe = state.java_runtime.get_java_exe(false, Some(&java_ver));
@@ -2395,7 +2416,7 @@ async fn run_native_java_cli_plugin(
         if let Some(ref jh) = java_home {
             proc_cmd.env("JAVA_HOME", jh);
             let old_path = std::env::var("PATH").unwrap_or_default();
-            proc_cmd.env("PATH", format!("{};{}", jh.join("bin").display(), old_path));
+            proc_cmd.env("PATH", format!("{}{}{}", jh.join("bin").display(), if cfg!(windows) { ";" } else { ":" }, old_path));
         }
         #[cfg(windows)]
         {

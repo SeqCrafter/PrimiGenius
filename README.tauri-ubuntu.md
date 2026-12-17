@@ -17,6 +17,10 @@ sudo apt install ./src-tauri/target/release/bundle/deb/*.deb
 
 数据默认在 Tauri 用户数据目录。不要让旧 Windows/Electron 或 Ubuntu 版本共用活动任务数据库。调试可用 `PRIMIGENIUS_DATA_DIR` 指向独立数据目录。可用 `PRIMIGENIUS_CONTAINER_SOCKET` 指定其他当前用户可访问的 Unix socket。
 
+### Java 插件
+
+Ubuntu 使用系统 JRE，不解压 Windows Java。安装插件要求的 Java 版本（GUI 插件须使用非 headless 的 JRE）；可以通过 `JAVA_HOME` 或 `PRIMIGENIUS_JAVA_HOME_8` 等版本变量选择运行时。只有 Windows 启动器的插件仍需 Linux 构建，不能直接运行 `.exe`。支持插件以 `launch_command_linux` 指定 Linux 启动器。
+
 ### R 运行时
 
 离线 R 镜像和许可证归档不在公开源代码中。保持主安装包轻量，可以把**已校验的完整 R 资源目录**用 `PRIMIGENIUS_R_BUNDLE` 交给应用。需要构建包含离线镜像的发行包时，通过 `PRIMIGENIUS_R_BUILD_BUNDLE` 指向完整资源目录；构建脚本有 SHA256 验证。Ubuntu 构建镜像的入口是 `python3 build/build_r_environment.py --build --output /path/to/new-r-bundle`，不走 WSL。R 真正安装、包管理及运行插件仍需在 Ubuntu 有效镜像上验收。
