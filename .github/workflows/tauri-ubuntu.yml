@@ -1,4 +1,4 @@
-name: Tauri Ubuntu preview
+name: Tauri Ubuntu packages
 on:
   push:
     branches: [tauri]
@@ -18,7 +18,7 @@ jobs:
       - name: Linux desktop build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev xvfb xdotool x11-utils openbox dbus-daemon podman librsvg2-bin libsecret-tools poppler-utils
+          sudo apt-get install -y libfuse2t64 file patchelf libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev xvfb xdotool x11-utils openbox dbus-daemon podman librsvg2-bin libsecret-tools poppler-utils
       - name: Test desktop and Rust contracts
         run: |
           node --test tauri-desktop/*.test.cjs
@@ -27,13 +27,20 @@ jobs:
           CHROMIUM_BIN="$(command -v google-chrome || command -v chromium)" node tauri-desktop/smoke.cjs
           cargo test --locked --manifest-path backend-rs/Cargo.toml
           cargo test --locked --manifest-path backend-rs/Cargo.toml podman_unix_http_roundtrip -- --ignored
-      - name: Build Debian package
+      - name: Build deb and AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
         id: package
-        run: npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --bundles deb -- --locked
-      - name: Launch packaged WebKitGTK window
+        run: npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --bundles deb,appimage -- --locked
+      - name: Launch both packages and verify WebKitGTK and backend
         run: |
           deb="$(find src-tauri/target/release/bundle/deb -name '*.deb' -print -quit)"
           dpkg-deb -x "$deb" "$RUNNER_TEMP/primi-deb"
+          image="$(realpath src-tauri/target/release/bundle/appimage/*.AppImage)"
+          (cd "$RUNNER_TEMP" && "$image" --appimage-extract >/dev/null)
+          for executable in "$RUNNER_TEMP/primi-deb/usr/bin/primigenius-ubuntu" "$RUNNER_TEMP/squashfs-root/AppRun"; do
+          export executable image
           dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" bash -eu <<'SMOKE'
             export PRIMIGENIUS_GUI_SMOKE=1 GDK_BACKEND=x11 NO_AT_BRIDGE=1
             export PRIMIGENIUS_DATA_DIR
@@ -41,7 +48,7 @@ jobs:
             log="$RUNNER_TEMP/primi-gui.log"
             openbox >"$RUNNER_TEMP/primi-window-manager.log" 2>&1 &
             wm_pid=$!
-            "$RUNNER_TEMP/primi-deb/usr/bin/primigenius-ubuntu" >"$log" 2>&1 &
+            "$executable" >"$log" 2>&1 &
             app_pid=$!
             cleanup() {
               result=$?
@@ -71,6 +78,7 @@ jobs:
             echo "Did not observe both a visible application window and a renderer-to-backend handshake" >&2
             exit 1
           SMOKE
+          done
       - name: Install and run signed FASTA Toolbox on rootless Podman
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: |
@@ -94,12 +102,14 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: primigenius-tauri-ubuntu-amd64
-          path: src-tauri/target/release/bundle/deb/*.deb
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
 
   release-v1-2-7:
     # Single explicitly requested publication. Routine branch pushes never publish.
-    if: ${{ github.repository == 'SeqCrafter/PrimiGenius' && github.ref == 'refs/heads/tauri' && github.event_name == 'push' && github.event.head_commit.message == 'Release PrimiGenius Ubuntu v1.2.7' }}
+    if: ${{ github.repository == 'SeqCrafter/PrimiGenius' && github.ref == 'refs/heads/tauri' && github.event_name == 'push' && github.event.head_commit.message == 'Publish Ubuntu 1.2.7 deb and AppImage' }}
     needs: build
     runs-on: ubuntu-24.04
     concurrency:
@@ -108,6 +118,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: primigenius-tauri-ubuntu-amd64
@@ -122,36 +135,29 @@ jobs:
           tag=v1.2.7
           cd release-assets
           shopt -s nullglob
-          packages=(*.deb)
+          packages=(deb/*.deb)
+          images=(appimage/*.AppImage)
+          [[ "${#images[@]}" == 1 ]]
           [[ "${#packages[@]}" == 1 ]]
           deb="${packages[0]}"
           [[ "$(dpkg-deb -f "$deb" Version)" == "${tag#v}" ]]
           [[ "$(dpkg-deb -f "$deb" Architecture)" == amd64 ]]
           asset=primigenius-ubuntu_1.2.7_amd64.deb
           if [[ "$deb" != "$asset" ]]; then mv -- "$deb" "$asset"; fi
-          sha256sum "$asset" > SHA256SUMS
-
-          # Create a lightweight tag only if absent. On retry, never move an existing tag.
-          tag_ref="repos/$GH_REPO/git/ref/tags/$tag"
-          if ! gh api "$tag_ref" --jq '.object.sha' > tag-sha.txt 2> tag-error.txt; then
-            if ! grep -Fq 'HTTP 404' tag-error.txt; then cat tag-error.txt >&2; exit 1; fi
-            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --jq '.object.sha' > tag-sha.txt
+          image=PrimiGenius-1.2.7-x86_64.AppImage
+          mv -- "${images[0]}" "$image"
+          sha256sum "$asset" "$image" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          old=1abea736d963e987db57a405c25bc42e4743ee7a
+          repo="repos/$GH_REPO"
+          [[ "$(gh api "$repo/git/ref/heads/tauri" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          current=$(gh api "$repo/git/ref/tags/$tag" --jq .object.sha)
+          if [[ "$current" == "$old" ]]; then
+            [[ "$(gh api "$repo/releases/tags/$tag" --jq .id)" == 485798440 ]]
+            gh api --method DELETE "$repo/releases/485798440"
+            gh api --method PATCH "$repo/git/refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=false
           fi
-          if [[ "$(cat tag-sha.txt)" != "$GITHUB_SHA" ]]; then
-            echo "Refusing to publish: $tag points to a different commit." >&2
-            exit 1
-          fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Refusing to overwrite an existing release for $tag." >&2
-            exit 1
-          fi
-          cat > release-notes.md <<NOTES
-          Ubuntu 24.04 amd64 Tauri build. The Community navigation column and the embedded web browser are not included. The plugin store and marketplace remain available.
-
-          CI verified the WebKitGTK window, Rust backend startup, and installation and execution of the signed FASTA Toolbox under rootless Podman. This package does not include the offline R image.
-
-          Built from commit $GITHUB_SHA.
-          NOTES
-          gh release create "$tag" "$asset" SHA256SUMS --verify-tag \
-            --title "PrimiGenius v1.2.7 (Ubuntu / Tauri)" --notes-file release-notes.md
+          [[ "$(gh api "$repo/git/ref/tags/$tag" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          gh release create "$tag" "$asset" "$image" SHA256SUMS --verify-tag \
+            --title "PrimiGenius v1.2.7 · Ubuntu (deb + AppImage)" --notes-file ../.github/ubuntu-1.2.7.md
           gh release view "$tag" --json url,tagName,isDraft,assets
