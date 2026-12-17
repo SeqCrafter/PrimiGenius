@@ -13,24 +13,57 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Install UI build dependencies without downloading Electron
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Linux desktop build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xdotool podman librsvg2-bin libsecret-tools poppler-utils
       - name: Test desktop and Rust contracts
         run: |
-          node --test ubuntu-ui/*.test.mjs
-          node --check ubuntu-ui/main.mjs
+          node --test tauri-desktop/*.test.cjs
+          node build/build_tauri_ui.cjs
+          node build/build_tauri_host.cjs
+          CHROMIUM_BIN="$(command -v google-chrome || command -v chromium)" node tauri-desktop/smoke.cjs
           cargo test --locked --manifest-path backend-rs/Cargo.toml
           cargo test --locked --manifest-path backend-rs/Cargo.toml podman_unix_http_roundtrip -- --ignored
       - name: Build Debian package
         run: npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --bundles deb -- --locked
-      - name: Check contents and upload preview artifact
+      - name: Launch packaged WebKitGTK window
+        run: |
+          deb="$(find src-tauri/target/release/bundle/deb -name '*.deb' -print -quit)"
+          dpkg-deb -x "$deb" "$RUNNER_TEMP/primi-deb"
+          xvfb-run -a bash -eu <<'SMOKE'
+            export PRIMIGENIUS_DATA_DIR
+            PRIMIGENIUS_DATA_DIR="$(mktemp -d)"
+            "$RUNNER_TEMP/primi-deb/usr/bin/primigenius-ubuntu" > "$RUNNER_TEMP/primi-gui.log" 2>&1 &
+            app_pid=$!
+            trap 'kill "$app_pid" 2>/dev/null || true; cat "$RUNNER_TEMP/primi-gui.log"' EXIT
+            timeout 25s xdotool search --sync --onlyvisible --name "^PrimiGenius$"
+            for try in {1..20}; do
+              if pgrep -P "$app_pid" -f "/backend/app" >/dev/null; then exit 0; fi
+              sleep 1
+            done
+            echo "Renderer did not start the packaged backend" >&2
+            exit 1
+          SMOKE
+      - name: Install and run signed FASTA Toolbox on rootless Podman
+        run: |
+          backend="$(find "$RUNNER_TEMP/primi-deb/usr/lib" -path '*/backend/app' -print -quit)"
+          host="$(find "$RUNNER_TEMP/primi-deb/usr/lib" -path '*/compat/host.cjs' -print -quit)"
+          podman info --format '{{.Host.Security.Rootless}}' | grep -qx true
+          export PRIMIGENIUS_CONTAINER_SOCKET="$RUNNER_TEMP/primigenius-test-podman.sock"
+          podman system service --time=0 "unix://$PRIMIGENIUS_CONTAINER_SOCKET" >"$RUNNER_TEMP/primi-podman.log" 2>&1 &
+          pid="$!"
+          trap 'kill "$pid" 2>/dev/null || true; cat "$RUNNER_TEMP/primi-podman.log"' EXIT
+          PG_E2E_PODMAN=1 node tauri-desktop/install-smoke.cjs "$backend" "$host"
+      - name: Check package contents
         run: |
           deb="$(find src-tauri/target/release/bundle/deb -name '*.deb' -print -quit)"
           test -n "$deb"
           dpkg-deb -c "$deb" > /tmp/primigenius-package.txt
           grep -q '/backend/app$' /tmp/primigenius-package.txt
+          grep -q '/compat/host.cjs$' /tmp/primigenius-package.txt
           if grep -Ei 'electron|chromium|wsl[.]|inner-browser|primigenius-bridge|app[.]exe' /tmp/primigenius-package.txt; then exit 1; fi
           dpkg-deb -f "$deb" Depends
       - uses: actions/upload-artifact@v4

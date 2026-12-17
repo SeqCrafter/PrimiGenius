@@ -2250,20 +2250,28 @@ pub async fn podman_export_image(
         )
             .into_response();
     };
-    let wsl_p = match host_path_to_wsl(&output_path) {
-        Ok(p) => p,
-        Err(e) => return Json(json!({ "status": "error", "message": e })).into_response(),
+    let res = if cfg!(target_os = "linux") {
+        let path = output_path.to_string_lossy().into_owned();
+        let image = image_ref.to_owned();
+        let mgr = Arc::clone(&state.podman_manager);
+        tokio::task::spawn_blocking(move || mgr.run_podman(&["save", "--format", "docker-archive", "-o", &path, &image], Duration::from_secs(24 * 3600)))
+            .await.ok().flatten()
+    } else {
+        let wsl_p = match host_path_to_wsl(&output_path) {
+            Ok(p) => p,
+            Err(e) => return Json(json!({ "status": "error", "message": e })).into_response(),
+        };
+        let cmd = format!(
+            "podman save --format docker-archive -o {} {}",
+            posix_shlex_quote(&wsl_p),
+            posix_shlex_quote(image_ref)
+        );
+        let mgr = Arc::clone(&state.podman_manager);
+        tokio::task::spawn_blocking(move || mgr.run_wsl(&cmd, Duration::from_secs(24 * 3600)))
+            .await
+            .ok()
+            .flatten()
     };
-    let cmd = format!(
-        "podman save --format docker-archive -o {} {}",
-        posix_shlex_quote(&wsl_p),
-        posix_shlex_quote(image_ref)
-    );
-    let mgr = Arc::clone(&state.podman_manager);
-    let res = tokio::task::spawn_blocking(move || mgr.run_wsl(&cmd, Duration::from_secs(24 * 3600)))
-        .await
-        .ok()
-        .flatten();
     match res {
         Some(o) if o.code == 0 => Json(json!({
             "status": "success",
@@ -2305,16 +2313,23 @@ pub async fn podman_load_image_archive(
         )
             .into_response();
     };
-    let wsl_p = match host_path_to_wsl(&input_path) {
-        Ok(p) => p,
-        Err(e) => return Json(json!({ "status": "error", "message": e })).into_response(),
+    let res = if cfg!(target_os = "linux") {
+        let path = input_path.to_string_lossy().into_owned();
+        let mgr = Arc::clone(&state.podman_manager);
+        tokio::task::spawn_blocking(move || mgr.run_podman(&["load", "-i", &path], Duration::from_secs(24 * 3600)))
+            .await.ok().flatten()
+    } else {
+        let wsl_p = match host_path_to_wsl(&input_path) {
+            Ok(p) => p,
+            Err(e) => return Json(json!({ "status": "error", "message": e })).into_response(),
+        };
+        let cmd = format!("podman load -i {}", posix_shlex_quote(&wsl_p));
+        let mgr = Arc::clone(&state.podman_manager);
+        tokio::task::spawn_blocking(move || mgr.run_wsl(&cmd, Duration::from_secs(24 * 3600)))
+            .await
+            .ok()
+            .flatten()
     };
-    let cmd = format!("podman load -i {}", posix_shlex_quote(&wsl_p));
-    let mgr = Arc::clone(&state.podman_manager);
-    let res = tokio::task::spawn_blocking(move || mgr.run_wsl(&cmd, Duration::from_secs(24 * 3600)))
-        .await
-        .ok()
-        .flatten();
     match res {
         Some(o) if o.code == 0 => {
             *state.images_cache.lock().unwrap() = None;

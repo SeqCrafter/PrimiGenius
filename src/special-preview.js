@@ -2,7 +2,8 @@
 const fs=require('fs').promises,path=require('path'),crypto=require('crypto'),{ipcRenderer}=require('electron');
 const {observeDisconnect}=require('./dom-lifecycle');
 function kind(file){return /\.tiff?$/i.test(file)?'tiff':/\.(pdb|cif|mmcif|sdf|mol2|xyz)$/i.test(file)?'structure':'genome';}
-async function asset(file){return fs.readFile(path.join(__dirname,'vendor/file-preview',file),'utf8');}
+async function bundledAsset(url){const response=await fetch(url);if(!response.ok)throw Error('Preview asset unavailable');return response.text();}
+async function asset(file){if(globalThis.__TAURI__)return bundledAsset('vendor/file-preview/'+file);return fs.readFile(path.join(__dirname,'vendor/file-preview',file),'utf8');}
 function mountSpecialPreview(container,filePath,{lang='zh'}={}){
     const doc=container.ownerDocument,win=doc.defaultView,token=crypto.randomBytes(16).toString('hex'),type=kind(filePath),zh=lang==='zh';
     const status=doc.createElement('div'),frame=doc.createElement('iframe');
@@ -45,6 +46,7 @@ function mountSpecialPreview(container,filePath,{lang='zh'}={}){
     async function add(file){const item=await ipcRenderer.invoke('file-preview-source-open',file);if(disposed){ipcRenderer.invoke('file-preview-source-close',item.id).catch(()=>{});return;}sources.push(item);return item;}
     async function message(event){
         if(disposed||event.source!==frame.contentWindow||event.data?.token!==token)return;
+        if(event.data.type==='controller-ready'&&globalThis.__TAURI__){frame.contentWindow.postMessage({token,type:'init',kind:type,files:sources,zh},'*');return;}
         if(event.data.type==='ready'){clearTimeout(timer);status.textContent=event.data.text||'';status.hidden=type!=='genome';frame.dataset.rendered='true';}
         if(event.data.type==='zoom'&&type==='tiff')footer.querySelector('.r-viewer-zoom-label').textContent=event.data.text+'%';
         if(event.data.type==='error'){clearTimeout(timer);status.hidden=false;status.textContent=event.data.text||'Preview failed';}
@@ -54,9 +56,13 @@ function mountSpecialPreview(container,filePath,{lang='zh'}={}){
     (async()=>{try{
         if(type==='structure'&&(await fs.stat(filePath)).size>32*1024*1024)throw Error(zh?'结构文件超过 32 MB 交互预览预算，请使用专用工具。':'Structure exceeds the 32 MB interactive-preview budget.');
         await add(filePath);if(disposed)return;
+        if(globalThis.__TAURI__){
+            frame.onload=()=>{if(!disposed)frame.contentWindow.postMessage({token,type:'init',kind:type,files:sources,zh},'*');};
+            frame.src='special-frame.html';return;
+        }
         const libraries=type==='tiff'?await Promise.all([asset('geotiff.js'),asset('openseadragon.min.js')]):[await asset(type==='structure'?'3dmol.min.js':'igv.min.js')];
         const script=text=>`<script nonce="${token}">${text.replace(/<\/script/gi,'<\\/script')}<\/script>`;
-        const controller=await fs.readFile(path.join(__dirname,'special-preview-frame.js'),'utf8');
+        const controller=globalThis.__TAURI__?await bundledAsset('special-preview-frame.js'):await fs.readFile(path.join(__dirname,'special-preview-frame.js'),'utf8');
         if(disposed)return;
         frame.onload=()=>{if(!disposed)frame.contentWindow.postMessage({token,type:'init',kind:type,files:sources,zh},'*');};
         frame.srcdoc=`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${token}' 'wasm-unsafe-eval'; connect-src pg-preview: blob: data:; style-src 'unsafe-inline'; img-src data: blob: pg-preview:; font-src data: blob:; worker-src blob:;"><style>html,body{margin:0;height:100%;font:13px system-ui;color:#333;background:#fff}#viewer{position:relative;width:100%;height:100%;min-height:200px}button,select{padding:5px 10px;border:1px solid #ddd;border-radius:5px;background:white;color:#333}button{cursor:pointer}</style><div id="viewer"></div>${libraries.map(script).join('')}${script(`const previewToken='${token}';`+controller)}`;

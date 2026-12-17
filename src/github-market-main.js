@@ -730,7 +730,7 @@ function register({ app, ipcMain, safeStorage, dialog, shell, getWindow, getBack
             });
             progress({ phase: 'install', text: '校验通过，正在安装插件' });
             const result = await request(`http://127.0.0.1:${getBackendPort()}/install-plugin-panel`, {
-                method: 'POST', data: { zipPath: zip, expected: { id: info.id, version: info.version, source: info.source, owner_github_id: info.owner_github_id } }, timeout: 120000 });
+                method: 'POST', data: { zipPath: zip, expected: { id: info.id, version: info.version, source: info.source, owner_github_id: info.owner_github_id } }, timeout: 120000, desktopToken: getBackendToken() });
             if (result.status !== 'success') throw new Error(result.message || '插件安装失败');
             progress({ phase: 'done', text: '插件安装成功' });
             return { ok: true, id: info.id, version: info.version };

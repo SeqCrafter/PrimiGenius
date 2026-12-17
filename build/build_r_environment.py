@@ -196,13 +196,16 @@ def main():
         if not args.build:
             raise RuntimeError('--extend-runtime requires --build')
     def run(*command, timeout=1800):
-        result = subprocess.run(['wsl.exe', '-d', args.distro, '-u', 'root', '--exec', *command],
+        argv = ['wsl.exe', '-d', args.distro, '-u', 'root', '--exec', *command] if sys.platform == 'win32' else list(command)
+        result = subprocess.run(argv,
                                 capture_output=True, text=True, encoding='utf-8', errors='replace',
                                 timeout=timeout, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if result.returncode:
             raise RuntimeError(result.stderr or result.stdout)
         return result.stdout.strip()
     def linux(path):
+        if sys.platform != 'win32':
+            return str(path.resolve())
         return '/mnt/' + str(path)[0].lower() + str(path)[2:].replace('\\', '/')
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='r-release-', dir=ROOT / 'build') as scratch:

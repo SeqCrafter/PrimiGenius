@@ -19,7 +19,7 @@ function openVectorEditor(f, options = {}, ctx = {}) {
     const { instance, rlog, escapeHtml, ipcRenderer } = ctx;
 
     const { sessionKey, liveMode, initialSvgText, windowPosition } = options;
-    const recoveryIdentity = file => file ? 'file:'+require('path').win32.normalize(file).toLowerCase() : sessionKey||f.name;
+    const recoveryIdentity = file => file ? 'file:'+(globalThis.__TAURI__ ? require('path').normalize(file) : require('path').win32.normalize(file).toLowerCase()) : sessionKey||f.name;
     let editorRecoveryKey = recoveryIdentity(f.path);
 
     // If sessionKey exists and editor is already open, update it in-place

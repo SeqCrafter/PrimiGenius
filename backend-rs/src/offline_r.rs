@@ -500,13 +500,18 @@ pub async fn install_pinned_r_image_archive(
         }
     }
 
-    let wsl_path = host_path_to_wsl(&archive_path)?;
     log_fn("[ARCHIVE_STATUS] Loading");
     let mgr_c = Arc::clone(mgr);
-    let load_cmd = format!("podman load -i {}", posix_shlex_quote(&wsl_path));
-    let res = tokio::task::spawn_blocking(move || mgr_c.run_wsl(&load_cmd, Duration::from_secs(24 * 3600)))
-        .await
-        .map_err(|e| e.to_string())?;
+    let res = if cfg!(target_os = "linux") {
+        let native_path = archive_path.to_string_lossy().into_owned();
+        tokio::task::spawn_blocking(move || mgr_c.run_podman(&["load","-i",&native_path], Duration::from_secs(24 * 3600)))
+            .await.map_err(|e| e.to_string())?
+    } else {
+        let wsl_path = host_path_to_wsl(&archive_path)?;
+        let load_cmd = format!("podman load -i {}", posix_shlex_quote(&wsl_path));
+        tokio::task::spawn_blocking(move || mgr_c.run_wsl(&load_cmd, Duration::from_secs(24 * 3600)))
+            .await.map_err(|e| e.to_string())?
+    };
     match res {
         Some(o) if o.code == 0 => {}
         Some(o) => {
@@ -541,7 +546,11 @@ pub async fn install_pinned_r_image_archive(
             "podman rmi --no-prune {}",
             posix_shlex_quote(R_DOCKER_IMAGE_TAGGED)
         );
-        let _ = tokio::task::spawn_blocking(move || mgr_r.run_wsl(&rm_cmd, Duration::from_secs(60))).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            if cfg!(target_os = "linux") {
+                mgr_r.run_podman(&["rmi","--no-prune",R_DOCKER_IMAGE_TAGGED], Duration::from_secs(60))
+            } else { mgr_r.run_wsl(&rm_cmd, Duration::from_secs(60)) }
+        }).await;
         return Err(format!(
             "imported image ID mismatch: expected {}, got {}",
             R_DOCKER_IMAGE_CONFIG_DIGEST,
@@ -881,6 +890,14 @@ impl OfflineR {
                 "R environment needs at least {} MiB free on the runtime disk",
                 required / (1024 * 1024)
             ));
+        }
+        if cfg!(target_os = "linux") {
+            let mgr = Arc::clone(&self.podman_manager);
+            let root = tokio::task::spawn_blocking(move || mgr.run_podman(&["info", "--format", "{{.Store.GraphRoot}}"], Duration::from_secs(10)))
+                .await.ok().flatten().filter(|r|r.code==0).map(|r|PathBuf::from(r.stdout.trim()))
+                .filter(|p|p.is_absolute()&&p.is_dir()).ok_or("Cannot check the rootless Podman storage filesystem")?;
+            if available_free_space(&root)<required { return Err("Insufficient free space in rootless Podman storage".into()); }
+            return Ok(());
         }
         if let Ok(Some(v)) = self
             .podman_manager

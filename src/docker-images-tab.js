@@ -145,7 +145,7 @@ function openDockerImagesTab(opts, ctx = {}) {
         }
 
         const fetchPodmanInfo = () => fetchDockerPanelJson('podman-info', '/podman/info', 3000, 10000);
-        const fetchWslStatus = () => fetchDockerPanelJson('wsl-status', '/podman/wsl-status', 5000, 8000);
+        const fetchWslStatus = () => fetchDockerPanelJson('wsl-status', globalThis.__TAURI__ ? '/podman/runtime-status' : '/podman/wsl-status', 5000, 8000);
         const fetchPodmanConfig = () => fetchDockerPanelJson('podman-config', '/podman/config', 5000, 8000);
         const fetchDockerNetworkProfile = () => fetchDockerPanelJson('network-profile', '/podman/network-profile', 10000, 5000);
         const fetchCustomMirrors = () => fetchDockerPanelJson('custom-mirrors', '/podman/custom-mirrors', 5000, 5000);
@@ -209,7 +209,7 @@ function openDockerImagesTab(opts, ctx = {}) {
             if (storageValue) storageValue.textContent = zh ? '本地管理' : 'Local Management';
             const spaceCard = infoBar.querySelector('.docker-space-card');
             if (spaceCard) {
-                spaceCard.title = zh ? '诊断空间占用、清理悬空镜像并压缩 WSL 磁盘' : 'Diagnose disk usage, prune dangling layers, and compact WSL disk';
+                spaceCard.title = globalThis.__TAURI__ ? (zh ? '诊断 Podman 存储空间' : 'Diagnose Podman storage') : zh ? '诊断空间占用、清理悬空镜像并压缩 WSL 磁盘' : 'Diagnose disk usage, prune dangling layers, and compact WSL disk';
                 const sv = spaceCard.querySelector('.info-value');
                 const sl = spaceCard.querySelector('.info-label');
                 if (sv) sv.textContent = zh ? '诊断与回收' : 'Diagnostics';
@@ -486,6 +486,38 @@ function openDockerImagesTab(opts, ctx = {}) {
                 if (machineCard) {
                     machineCard.onclick = async () => {
                         const zh = ctx.currentLang === 'zh';
+                        if (globalThis.__TAURI__) {
+                            const dialog = document.createElement('dialog');
+                            dialog.dataset.dockerPanelDialog = 'machine';
+                            dialog.innerHTML = `<h3>Rootless Podman</h3><p class="native-podman-status" role="status"></p>
+                                <p>${zh?'Ubuntu 使用当前用户的 Podman socket，不使用 WSL。':'Ubuntu uses the current user’s Podman socket, not WSL.'}</p>
+                                <code>systemctl --user enable --now podman.socket</code>
+                                <p><button class="native-podman-retry">${zh?'重新连接':'Reconnect'}</button>
+                                <button class="native-podman-close">${zh?'关闭':'Close'}</button></p>`;
+                            const label=dialog.querySelector('.native-podman-status'), retry=dialog.querySelector('.native-podman-retry');
+                            const check=async()=>{
+                                retry.disabled=true; label.textContent=zh?'正在连接…':'Connecting…';
+                                const deadline=Date.now()+12000;
+                                try {
+                                    do {
+                                        const response=await post('/podman/auto-setup',{});
+                                        if(response.status==='success') {
+                                            label.textContent=zh?'已连接':'Connected';
+                                            invalidateDockerPanelCache('podman-info','wsl-status');
+                                            _lastDockerInfoTime=0;loadDockerInfo();loadLocalImages();return;
+                                        }
+                                        if(Date.now()>=deadline)break;
+                                        await new Promise(resolve=>setTimeout(resolve,1000));
+                                    } while(dialog.isConnected);
+                                    label.textContent=zh?'未连接，请确认 podman.socket 正在运行。':'Not connected. Check podman.socket.';
+                                } catch(error) {label.textContent=error.message;}
+                                finally {retry.disabled=false;}
+                            };
+                            retry.onclick=check;
+                            dialog.querySelector('.native-podman-close').onclick=()=>dialog.close();
+                            dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+                            document.body.append(dialog);dialog.showModal();check();return;
+                        }
                         const dlg = document.createElement('dialog');
                         dlg.dataset.dockerPanelDialog = 'machine';
                         dlg.style.cssText = 'border:none;border-radius:12px;padding:0;background:#fff;box-shadow:0 8px 32px rgba(0,0,0,0.3);z-index:200000;min-width:480px;max-width:600px;';

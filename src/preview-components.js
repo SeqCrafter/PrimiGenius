@@ -1,6 +1,7 @@
 'use strict';
 const path=require('path');
 function stylesheet(document,file){
+    if (globalThis.__TAURI__) return; // Loaded by the packaged HTML before layout.
     if([...document.querySelectorAll('style[data-preview-stylesheet]')].some(style=>style.dataset.previewStylesheet===file))return;
     // Apply the small local stylesheet before Tabulator measures header and row heights.
     const style=document.createElement('style');style.dataset.previewStylesheet=file;

@@ -89,7 +89,7 @@ impl EmbeddedRuntime {
     }
 
     #[cfg(target_os = "linux")]
-    fn native_socket() -> std::path::PathBuf {
+    pub(crate) fn native_socket() -> std::path::PathBuf {
         if let Some(path) = std::env::var_os("PRIMIGENIUS_CONTAINER_SOCKET").map(std::path::PathBuf::from).filter(|p| p.is_absolute()) {
             return path;
         }

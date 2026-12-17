@@ -457,7 +457,13 @@ impl PodmanManager {
     }
 
     pub fn run_podman(&self, args: &[&str], timeout: Duration) -> Option<CmdResult> {
-        if cfg!(target_os = "linux") { return run_hidden_command("podman", args, timeout); }
+        #[cfg(target_os = "linux")]
+        {
+            let endpoint = format!("unix://{}", EmbeddedRuntime::native_socket().display());
+            let mut native = vec!["--remote", "--url", endpoint.as_str()];
+            native.extend_from_slice(args);
+            return run_hidden_command("podman", &native, timeout);
+        }
         let dname = self.wsl_distro_name();
         let mut full = vec!["-d", dname.as_str(), "-u", "root", "--exec", "podman"];
         full.extend_from_slice(args);

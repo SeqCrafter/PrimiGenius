@@ -7,9 +7,13 @@ let assets;
 
 function loadAssets() {
     if (!assets) {
-        assets = Promise.all([
-            fs.readFile(require.resolve('jszip/dist/jszip.min.js'), 'utf8'),
-            fs.readFile(require('path').join(require('path').dirname(require.resolve('docx-preview')), 'docx-preview.min.js'), 'utf8')
+        const load = name => fetch('vendor/file-preview/' + name).then(response => {
+            if (!response.ok) throw new Error('Document preview asset unavailable');
+            return response.text();
+        });
+        assets = Promise.all(globalThis.__TAURI__ ? [load('jszip.min.js'), load('docx-preview.min.js')] : [
+            fs.readFile(require['resolve']('jszip/dist/jszip.min.js'), 'utf8'),
+            fs.readFile(require('path').join(require('path').dirname(require['resolve']('docx-preview')), 'docx-preview.min.js'), 'utf8')
         ]).catch(error => { assets = undefined; throw error; });
     }
     return assets;
@@ -72,12 +76,13 @@ function mountDocxPreview(container, filePath, {lang = 'zh', onDimensions = () =
             if (stat.size > 32 * 1024 * 1024) throw Error(zh
                 ? 'DOCX 超过 32 MB 快速预览上限，请使用系统应用打开。'
                 : 'DOCX exceeds the 32 MB quick-preview limit. Open with the system application.');
-            const [data, scripts] = await Promise.all([fs.readFile(filePath), loadAssets()]);
+            const [data, scripts] = await Promise.all([fs.readFile(filePath), globalThis.__TAURI__ ? null : loadAssets()]);
             if (disposed) return;
             const buffer = Uint8Array.from(data).buffer;
             frame.onload = () => {
                 if (!disposed) frame.contentWindow.postMessage({token, buffer}, '*', [buffer]);
             };
+            if (globalThis.__TAURI__) { frame.src = 'docx-frame.html'; return; }
             const script = text => `<script nonce="${token}">${text.replace(/<\/script/gi, '<\\/script')}<\/script>`;
             // All scripts are bundled locally. The opaque sandbox has no Node API,
             // and document links, external images/fonts and network access are blocked.

@@ -136,7 +136,14 @@ pub async fn guard_runtime_and_headers(
     let desktop_token_configured = !state.desktop_token().is_empty();
     let valid_token = has_valid_desktop_token(&state, &req);
 
-    if origin == "null" {
+    let tauri_session = cfg!(target_os = "linux")
+        && std::env::var_os("PRIMIGENIUS_TAURI_DESKTOP").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let tauri_origin = matches!(origin.as_str(), "tauri://localhost" | "http://tauri.localhost");
+    if tauri_origin {
+        if !tauri_session || !valid_token {
+            return json_error(StatusCode::FORBIDDEN, "Tauri request requires desktop session token");
+        }
+    } else if origin == "null" {
         if desktop_token_configured && !valid_token {
             return json_error(
                 StatusCode::FORBIDDEN,

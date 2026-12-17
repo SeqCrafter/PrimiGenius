@@ -2920,14 +2920,15 @@ function showFilePreview(filePath, fileName) {
         pdfOverlay.innerHTML = `
             <div class="r-viewer-window" style="width:85%;max-width:1100px;height:85%;">
                 <div class="r-viewer-header">
-                    <span><i class="fas fa-file-pdf" style="color:#ef5350;"></i> ${fileName}</span>
+                    <span><i class="fas fa-file-pdf" style="color:#ef5350;"></i> ${escapeHtml(fileName)}</span>
                     <button class="r-viewer-close"><i class="fas fa-times"></i></button>
                 </div>
                 <div class="r-viewer-body r-pdf-body" style="padding:0;background:#e5e7eb;flex:1;overflow:hidden;">
-                    <iframe src="${pdfUrl}" style="width:100%;height:100%;border:none;"></iframe>
+                    ${globalThis.__TAURI__ ? '' : `<iframe src="${pdfUrl}" style="width:100%;height:100%;border:none;"></iframe>`}
                 </div>
             </div>
         `;
+        if (globalThis.__TAURI__) require('./pdf-preview-linux').mountPdfPreview(pdfOverlay.querySelector('.r-pdf-body'), filePath, currentLang);
         const pdfWin = pdfOverlay.querySelector('.r-viewer-window');
         const pdfHeader = pdfOverlay.querySelector('.r-viewer-header');
         decoratePreviewHeader(pdfHeader,filePath,currentLang);
@@ -2960,7 +2961,7 @@ function showFilePreview(filePath, fileName) {
     else if (isTable) fileIcon = 'fa-table';
     else if (isHtml) fileIcon = 'fa-code';
     else if (ext === 'docx') fileIcon = 'fa-file-word';
-    headerLeft.innerHTML = `<i class="fas ${fileIcon}" style="flex-shrink:0;"></i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${filePath}">${fileName}</span>${isTable ? '<span class="wf-table-dims" style="color:#90caf9;font-weight:400;flex-shrink:0;margin-left:4px;"></span>' : ''}`;
+    headerLeft.innerHTML = `<i class="fas ${fileIcon}" style="flex-shrink:0;"></i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${filePath}">${escapeHtml(fileName)}</span>${isTable ? '<span class="wf-table-dims" style="color:#90caf9;font-weight:400;flex-shrink:0;margin-left:4px;"></span>' : ''}`;
 
     // Right: open externally button + close button
     const headerRight = document.createElement('div');
@@ -5974,6 +5975,7 @@ function openRuntimeStorageDialog(onChanged) {
     const refresh = dlg.querySelector('.runtime-storage-refresh');
     const prune = dlg.querySelector('.runtime-storage-prune');
     const compact = dlg.querySelector('.runtime-storage-compact');
+    if (globalThis.__TAURI__) compact.hidden = true;
     const sparse = dlg.querySelector('.runtime-storage-sparse');
     const memReclaim = dlg.querySelector('.runtime-storage-memory-reclaim');
     const includeRecent = dlg.querySelector('.runtime-storage-include-recent');
@@ -6039,10 +6041,10 @@ function openRuntimeStorageDialog(onChanged) {
         refresh.disabled = busy || Boolean(pendingAction);
         prune.disabled = refresh.disabled || !diagnosis?.idle;
         compact.disabled = prune.disabled || !Number.isFinite(diagnosis?.vhdx_bytes);
-        const canOfferSparse = diagnosis?.sparse_enabled === false && Number.isFinite(diagnosis?.vhdx_bytes);
+        const canOfferSparse = !globalThis.__TAURI__ && diagnosis?.sparse_enabled === false && Number.isFinite(diagnosis?.vhdx_bytes);
         sparse.hidden = !canOfferSparse;
         sparse.disabled = prune.disabled || !canOfferSparse;
-        const canOfferMemReclaim = diagnosis?.memory_reclaim_enabled === false;
+        const canOfferMemReclaim = !globalThis.__TAURI__ && diagnosis?.memory_reclaim_enabled === false;
         memReclaim.hidden = !canOfferMemReclaim;
         memReclaim.disabled = refresh.disabled || !canOfferMemReclaim;
         confirmation.hidden = !pendingAction;
@@ -6205,7 +6207,7 @@ function createTabFrame(tabId, title, renderContentCallback, opts) {
     const tabEl = document.createElement('div'); 
     tabEl.className = 'tab'; 
     tabEl.id = `btn-${tabId}`;
-    tabEl.innerHTML = `<span>${title}</span><span class="tab-close" onclick="closeTab('${tabId}', event)">×</span>`;
+    tabEl.innerHTML = `<span>${title}</span><span class="tab-close">×</span>`;
     _bindTabInteractions(tabEl, tabId);
     // 支持拖拽排序
     tabEl.draggable = true;
@@ -6275,6 +6277,7 @@ function _selectTabRange(tabId) {
 }
 
 function _bindTabInteractions(tabEl, tabId) {
+    tabEl.querySelector('.tab-close')?.addEventListener('click', event => closeTab(tabId, event));
     tabEl.onclick = event => {
         if (event.target.closest('.tab-close')) return;
         if (event.ctrlKey || event.metaKey) {
@@ -6879,7 +6882,7 @@ function openWelcomeTab() {
         const tabEl = document.createElement('div');
         tabEl.className = 'tab';
         tabEl.id = 'btn-welcome';
-        tabEl.innerHTML = `<span class="tab-title">${t('welcome-tab')}</span><span class="tab-close" onclick="closeTab('welcome', event)">×</span>`;
+        tabEl.innerHTML = `<span class="tab-title">${t('welcome-tab')}</span><span class="tab-close">×</span>`;
         _bindTabInteractions(tabEl, 'welcome');
         tabEl.draggable = true;
         tabEl.addEventListener('dragstart', _onTabDragStart);
@@ -6950,7 +6953,7 @@ function renderWebappUI(instance, container) {
     const iframeSrc = `${API_BASE}/plugin-webapp/${p.id}/${entryFile}`;
 
     let iframeHtml = `<div class="webapp-iframe-wrap" style="flex:1;display:flex;position:relative;${hasMultiplePages ? 'border-radius:0 0 8px 8px;' : 'border-radius:8px;'}overflow:hidden;border:1px solid #e0e0e0;border-top:none;">
-        <iframe class="webapp-iframe" src="${iframeSrc}" style="width:100%;height:100%;border:none;background:#fff;" allow="clipboard-read; clipboard-write"></iframe>
+        <iframe class="webapp-iframe" src="${iframeSrc}" style="width:100%;height:100%;border:none;background:#fff;" allow="clipboard-read; clipboard-write" ${globalThis.__TAURI__ ? 'sandbox="allow-scripts allow-forms allow-downloads"' : ''}></iframe>
     </div>`;
 
     container.innerHTML = `
@@ -9285,10 +9288,11 @@ function renderRPanelUI(instance, container) {
                     <button class="r-viewer-close"><i class="fas fa-times"></i></button>
                 </div>
                 <div class="r-viewer-body r-pdf-body" style="padding:0;background:#e5e7eb;flex:1;overflow:hidden;">
-                    <iframe src="${fileUrl}" style="width:100%;height:100%;border:none;"></iframe>
+                    ${globalThis.__TAURI__ ? '' : `<iframe src="${fileUrl}" style="width:100%;height:100%;border:none;"></iframe>`}
                 </div>
             </div>
         `;
+        if (globalThis.__TAURI__) require('./pdf-preview-linux').mountPdfPreview(overlay.querySelector('.r-pdf-body'), f.path, currentLang);
         const win = overlay.querySelector('.r-viewer-window');
         const header = overlay.querySelector('.r-viewer-header');
         decoratePreviewHeader(header,f.path,currentLang);
@@ -11194,7 +11198,7 @@ function _bootstrapStandaloneEditor(filename, svgText, sessionKey, sourcePath = 
                 : (zh ? `搜索: ${selectedText.substring(0, 30)}${selectedText.length > 30 ? '...' : ''}` : `Search: ${selectedText.substring(0, 30)}${selectedText.length > 30 ? '...' : ''}`);
             const visitItem = document.createElement('div');
             visitItem.className = 'global-ctx-item';
-            visitItem.innerHTML = `<i class="fas fa-external-link-alt"></i> ${visitLabel}`;
+            visitItem.innerHTML = `<i class="fas fa-external-link-alt"></i> ${escapeHtml(visitLabel)}`;
             visitItem.onclick = () => {
                 let url;
                 if (isUrl) {

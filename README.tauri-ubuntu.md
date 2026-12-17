@@ -1,25 +1,28 @@
-# PrimiGenius Tauri / Ubuntu（预览）
+# PrimiGenius 1.2.7 · Tauri / Ubuntu
 
-此分支以 Rust 后端 1.2.7 为基础。Ubuntu 桌面包用系统 WebKitGTK，不包含 Electron/Chromium、WSL 安装器、内置 Libpod 或桥接二进制。内置浏览器已移除，项目文档交给系统浏览器。旧 Windows 构建入口仍在分支里，不用于 Ubuntu 包。
+目标是保留 **原版界面和业务功能**，而不是用简化壳替换它。构建直接使用原来的 `src/index.html`、CSS、主渲染器、插件商店、自由市场、社区、工作流、CLI/R 表单和预览模块。只取消通用内置浏览器，外部链接与 GitHub 授权交给系统浏览器。
 
-## 构建与使用
+Ubuntu 使用系统 WebKitGTK、Rust 后端和 rootless Podman，不打包 Electron、Chromium、WSL 或 Windows 安装程序。原版依赖 Node 的部分（插件下载校验、GitHub 自由市场、文件预览 worker）暂由 Ubuntu 系统 Node.js 的本地子进程承担；不捆绑 Node 或浏览器。它只接收带随机会话凭据的本地请求，不开放通用执行命令，GitHub 凭据用桌面 Secret Service 保存。
 
-从 Ubuntu 24.04 构建。依赖 Rust/Cargo、Node/npm、C 编译器，以及 GTK/WebKitGTK 开发库：
+## 构建
 
 ```sh
 sudo apt install build-essential libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
-  libayatana-appindicator3-dev librsvg2-dev podman xdg-utils
+  libayatana-appindicator3-dev librsvg2-dev librsvg2-bin libsecret-tools podman xdg-utils
 systemctl --user enable --now podman.socket
+npm ci --ignore-scripts --no-audit --no-fund
 npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --bundles deb -- --locked
 sudo apt install ./src-tauri/target/release/bundle/deb/*.deb
 ```
 
-不需要 npm 安装原项目的 Electron 依赖。Actions 生成 CI artifact，不自动打标签或创建 Release。开发时可先运行 `bash build/prepare_tauri_backend.sh`，再运行 `npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri dev`。
+数据默认在 Tauri 用户数据目录。不要让旧 Windows/Electron 或 Ubuntu 版本共用活动任务数据库。调试可用 `PRIMIGENIUS_DATA_DIR` 指向独立数据目录。可用 `PRIMIGENIUS_CONTAINER_SOCKET` 指定其他当前用户可访问的 Unix socket。
 
-应用使用当前用户的 Podman Unix socket，不启动、停止或重置系统服务，也不默认退回有更高权限的系统 socket。调试可用绝对路径 `PRIMIGENIUS_CONTAINER_SOCKET`。数据使用 Tauri 的用户数据目录，亦可设置 `PRIMIGENIUS_DATA_DIR` 指向另一个专用目录。旧 Ubuntu 版的数据不自动迁移，请先备份，不要让两个版本共用任务数据库。
+### R 运行时
 
-## 功能边界
+离线 R 镜像和许可证归档不在公开源代码中。保持主安装包轻量，可以把**已校验的完整 R 资源目录**用 `PRIMIGENIUS_R_BUNDLE` 交给应用。需要构建包含离线镜像的发行包时，通过 `PRIMIGENIUS_R_BUILD_BUNDLE` 指向完整资源目录；构建脚本有 SHA256 验证。Ubuntu 构建镜像的入口是 `python3 build/build_r_environment.py --build --output /path/to/new-r-bundle`，不走 WSL。R 真正安装、包管理及运行插件仍需在 Ubuntu 有效镜像上验收。
 
-预览壳保留本地安装插件、运行普通容器 CLI 插件、任务取消、历史日志和分块文本/表格预览。复杂动态参数、R/Java、工作流画布、在线插件商店、IGV/3D/PDF 导出尚未迁移；不要把本分支当成完整功能替换。请只安装信任的插件。Tauri 私有命令映射到有限的本地 Rust API，不给页面通用 shell 或 HTTP 代理权限。
+## 验收状态
 
-Ubuntu 验收：安装产物、以普通用户连接 rootless Podman，安装可信 CLI 插件，跑通镜像拉取和包含空格/中文的输入输出路径，检查取消、日志、重启后历史、表格分页。另启动无归属标签的容器，确认退出不会停止它。桌面内存、冷启动、安装总占用应与同功能构建实测，不能用包名或框架推断。
+此分支是原版体验的迁移候选，不能以「打包成功」替代「全功能一致」。GitHub Actions 检查原版商店的浏览/安装按钮和条件表单，使用实际发布的签名 ZIP 验证 FASTA Toolbox 安装，验证 Rust API 同源安全限制，并启动打包的 WebKitGTK 应用。
+
+发布前仍须在真实 Ubuntu 桌面逐项验收：FASTA 的输入文件选择、实际 Podman 运算、结果和日志；R 包安装及 R 脚本；镜像管理、任务取消与异常恢复；工作流保存/重开与串联；GitHub 账号、自由市场的安装和发布授权；高级预览与矢量编辑/导出。不要把未验收的项目标为通过。
