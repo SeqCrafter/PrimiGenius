@@ -2596,6 +2596,48 @@ async fn run_plugin_inner(state: &Arc<AppState>, mut data: Value) -> Response {
     Json(val).into_response()
 }
 
+// runc cannot create a child mountpoint once /tool_root is read-only.
+// Only prepare the empty target on the host. Never follow a plugin symlink.
+fn prepare_scripts_mount(bin: &Path) -> std::io::Result<()> {
+    if !fs::symlink_metadata(bin)?.is_dir() {
+        return Err(std::io::Error::other("expected a real plugin bin directory"));
+    }
+    let target = bin.join("scripts");
+    match fs::create_dir(&target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+            && fs::symlink_metadata(&target)?.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    #[test]
+    fn nested_scripts_target_exists_before_readonly_bind() {
+        let bin = tempfile::tempdir().unwrap();
+        prepare_scripts_mount(bin.path()).unwrap();
+        let target = bin.path().join("scripts");
+        assert!(target.is_dir());
+        fs::write(target.join("existing"), b"keep").unwrap();
+        prepare_scripts_mount(bin.path()).unwrap();
+        assert_eq!(fs::read(target.join("existing")).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_mount_targets() {
+        let bin = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), bin.path().join("scripts")).unwrap();
+        assert!(prepare_scripts_mount(bin.path()).is_err());
+        assert!(prepare_scripts_mount(&bin.path().join("scripts")).is_err());
+        assert!(!outside.path().join("scripts").exists());
+    }
+}
+
 pub async fn execute_run_plugin(state: &Arc<AppState>, mut data: Value) -> Value {
     let run_start = Local::now();
     let resume_from_run_id = data
@@ -3199,7 +3241,10 @@ pub async fn execute_run_plugin(state: &Arc<AppState>, mut data: Value) -> Value
                 volumes.push((PathBuf::from(&plugin_dir_str).join("bin"), "/tool_root".into(), "ro"));
             }
             let scripts_dir = Path::new(&plugin_dir_str).join("scripts");
-            if scripts_dir.is_dir() {
+            let has_scripts = scripts_dir.is_dir();
+            let scripts_dir_needs_target = has_scripts
+                && cfg.get("local_binary").and_then(Value::as_bool).unwrap_or(false);
+            if has_scripts {
                 volumes.push((scripts_dir, "/tool_root/scripts".into(), "ro"));
             }
             if let Some(cdir) = cfg.get("cache_dir").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -3478,6 +3523,16 @@ pub async fn execute_run_plugin(state: &Arc<AppState>, mut data: Value) -> Value
                 }
             }
 
+            let report_error = |message: String| {
+                let line = format!("[ERROR] {}", message);
+                state.sys_log(Some(&effective_run_id), "Linux", &line);
+                if let Ok(mut guard) = lf.lock() {
+                    if let Some(f) = guard.as_mut() {
+                        let _ = writeln!(f, "{}", line);
+                    }
+                }
+            };
+
             let mut envs: HashMap<String, String> = HashMap::new();
             for k in [
                 "OMP_NUM_THREADS",
@@ -3559,10 +3614,21 @@ pub async fn execute_run_plugin(state: &Arc<AppState>, mut data: Value) -> Value
                 break;
             }
 
-            let created_cid = match client
-                .create_container(cont_name.as_deref(), create_payload, Duration::from_secs(30))
-                .await
-            {
+            let prepare = if scripts_dir_needs_target {
+                let bin = Path::new(&plugin_dir_str).join("bin");
+                prepare_scripts_mount(&bin).map_err(|e| {
+                    format!("Cannot prepare {} for /tool_root/scripts: {}", bin.join("scripts").display(), e)
+                })
+            } else {
+                Ok(())
+            };
+            let created = match prepare {
+                Ok(()) => client
+                    .create_container(cont_name.as_deref(), create_payload, Duration::from_secs(30))
+                    .await,
+                Err(e) => Err(e),
+            };
+            let created_cid = match created {
                 Ok(id) => id,
                 Err(e) => {
                     failed_tasks.push(sample_name.clone());
@@ -3576,7 +3642,12 @@ pub async fn execute_run_plugin(state: &Arc<AppState>, mut data: Value) -> Value
                         None,
                     );
                     state.wsl_rlibs_accel.cleanup_container_scratch(&state.podman_manager, linux_scratch.as_deref());
-                    state.sys_log(Some(&effective_run_id), "Linux", &format!("[ERROR] Container create failed: {}", e));
+                    report_error(format!("Container create failed: {}", e));
+                    if let Ok(mut guard) = lf.lock() {
+                        if let Some(f) = guard.as_mut() {
+                            let _ = writeln!(f, "Status       : FAILED ❌");
+                        }
+                    }
                     continue;
                 }
             };
@@ -3620,14 +3691,22 @@ pub async fn execute_run_plugin(state: &Arc<AppState>, mut data: Value) -> Value
                         }
                     },
                 );
-                if client.start_container(&created_cid).await.is_ok() {
+                if let Err(e) = client.start_container(&created_cid).await {
+                    report_error(format!("Container {} start failed: {}", created_cid, e));
+                } else {
                     let _ = state.docker_events_tx.send(
                         json!({ "Type": "container", "Action": "start", "id": created_cid, "from": img })
                             .to_string(),
                     );
-                    exit_code = robust_container_wait(state, &client, &created_cid, None)
-                        .await
-                        .unwrap_or(-1);
+                    match robust_container_wait(state, &client, &created_cid, None).await {
+                        Ok(code) => {
+                            exit_code = code;
+                            if code != 0 && !state.is_run_cancelled(&effective_run_id) {
+                                report_error(format!("Container {} exited with code {}", created_cid, code));
+                            }
+                        }
+                        Err(e) => report_error(format!("Container {} wait failed: {}", created_cid, e)),
+                    }
                 }
                 stop_flag.trigger();
                 let _ = tokio::time::timeout(Duration::from_secs(5), log_handle).await;

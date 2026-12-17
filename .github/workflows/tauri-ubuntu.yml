@@ -86,7 +86,8 @@ jobs:
           host="$(find "$RUNNER_TEMP/primi-deb/usr/lib" -path '*/compat/host.cjs' -print -quit)"
           podman info --format '{{.Host.Security.Rootless}}' | grep -qx true
           export PRIMIGENIUS_CONTAINER_SOCKET="$RUNNER_TEMP/primigenius-test-podman.sock"
-          podman system service --time=0 "unix://$PRIMIGENIUS_CONTAINER_SOCKET" >"$RUNNER_TEMP/primi-podman.log" 2>&1 &
+          runc --version
+          podman --runtime "$(command -v runc)" system service --time=0 "unix://$PRIMIGENIUS_CONTAINER_SOCKET" >"$RUNNER_TEMP/primi-podman.log" 2>&1 &
           pid="$!"
           trap 'kill "$pid" 2>/dev/null || true; cat "$RUNNER_TEMP/primi-podman.log"' EXIT
           PG_E2E_PODMAN=1 node tauri-desktop/install-smoke.cjs "$backend" "$host"
@@ -109,7 +110,7 @@ jobs:
 
   release-v1-2-7:
     # Single explicitly requested publication. Routine branch pushes never publish.
-    if: ${{ github.repository == 'SeqCrafter/PrimiGenius' && github.ref == 'refs/heads/tauri' && github.event_name == 'push' && github.event.head_commit.message == 'Publish Ubuntu 1.2.7 deb and AppImage' }}
+    if: ${{ github.repository == 'SeqCrafter/PrimiGenius' && github.ref == 'refs/heads/tauri' && github.event_name == 'push' && github.event.head_commit.message == 'Fix read-only plugin mounts and republish Ubuntu 1.2.7' }}
     needs: build
     runs-on: ubuntu-24.04
     concurrency:
@@ -148,16 +149,17 @@ jobs:
           mv -- "${images[0]}" "$image"
           sha256sum "$asset" "$image" > SHA256SUMS
           sha256sum -c SHA256SUMS
-          old=1abea736d963e987db57a405c25bc42e4743ee7a
+          old=06e4c415eb6845df56af90b601c85bc7f09b7669
           repo="repos/$GH_REPO"
           [[ "$(gh api "$repo/git/ref/heads/tauri" --jq .object.sha)" == "$GITHUB_SHA" ]]
           current=$(gh api "$repo/git/ref/tags/$tag" --jq .object.sha)
           if [[ "$current" == "$old" ]]; then
-            [[ "$(gh api "$repo/releases/tags/$tag" --jq .id)" == 485798440 ]]
-            gh api --method DELETE "$repo/releases/485798440"
+            [[ "$(gh api "$repo/releases/tags/$tag" --jq .id)" == 485814020 ]]
             gh api --method PATCH "$repo/git/refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=false
           fi
           [[ "$(gh api "$repo/git/ref/tags/$tag" --jq .object.sha)" == "$GITHUB_SHA" ]]
-          gh release create "$tag" "$asset" "$image" SHA256SUMS --verify-tag \
+          [[ "$(gh api "$repo/releases/tags/$tag" --jq .id)" == 485814020 ]]
+          gh release upload "$tag" "$asset" "$image" SHA256SUMS --clobber
+          gh release edit "$tag" \
             --title "PrimiGenius v1.2.7 · Ubuntu (deb + AppImage)" --notes-file ../.github/ubuntu-1.2.7.md
           gh release view "$tag" --json url,tagName,isDraft,assets

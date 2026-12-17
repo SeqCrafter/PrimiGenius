@@ -1,6 +1,11 @@
 ## PrimiGenius 1.2.7 · Ubuntu 24.04 LTS（x86-64）
 
-本次重新发布新增 **AppImage**，同时提供 **Debian 安装包**。两种格式任选其一。下载后可将安装包与 `SHA256SUMS` 放在同一目录，运行 `sha256sum --check --ignore-missing SHA256SUMS` 检查文件完整性。
+**1.2.7 容器挂载修复版**。已下载旧版的用户请完全退出应用并重新下载安装。deb 用户可用下方命令 重新安装同版本，AppImage 用户请替换旧文件。
+
+- 修复 runc 在只读目录中创建 `/tool_root/scripts` 挂载点失败的问题。FASTA Toolbox 等插件可在容器启动前准备好目录，插件文件仍以只读方式挂载。
+- 任务日志会记录容器创建、启动和等待失败的原因，以及非零退出码，方便排查立即失败的任务。
+
+提供 **AppImage** 和 **Debian 安装包**。两种格式任选其一。下载后可将安装包与 `SHA256SUMS` 放在同一目录，运行 `sha256sum --check --ignore-missing SHA256SUMS` 检查文件完整性。
 
 ### 这个版本有哪些变化
 
@@ -15,7 +20,7 @@
 
 ```bash
 sudo apt update
-sudo apt install ./primigenius-ubuntu_1.2.7_amd64.deb
+sudo apt install --reinstall ./primigenius-ubuntu_1.2.7_amd64.deb
 systemctl --user enable --now podman.socket
 primigenius-ubuntu
 ```
