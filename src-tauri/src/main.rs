@@ -70,6 +70,15 @@ async fn backend(app: AppHandle, state: State<'_, Session>, op: String, data: Op
     let response = request.header("X-PrimiGenius-Desktop", token).send().await.map_err(|e| e.to_string())?;
     let status = response.status();
     let value: Value = response.json().await.map_err(|e| e.to_string())?;
+    // /check-podman uses HTTP 200 with status:error for a negative readiness probe.
+    // Keep that separate from HTTP/IPC failures (e.g. a backend that failed to start).
+    if op == "engine" && status.is_success() {
+        return match value.get("status").and_then(Value::as_str) {
+            Some("success") => Ok(json!({ "ready": true })),
+            Some("error") => Ok(json!({ "ready": false })),
+            _ => Err("Invalid Podman readiness response".into()),
+        };
+    }
     if !status.is_success() || value.get("status").and_then(Value::as_str) == Some("error") {
         return Err(value.get("message").or_else(|| value.get("error")).and_then(Value::as_str).unwrap_or("Backend request failed").into());
     }

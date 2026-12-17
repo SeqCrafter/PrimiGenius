@@ -8,11 +8,15 @@ const click = (id, fn) => $(id).addEventListener('click', () => {
   Promise.resolve().then(fn).catch(displayError);
 });
 let plugins = [], fields = [], selectedRun = '', currentRun = '', seq = 0, previewId = '', page = 0, busy = false, polling = false, engine = false;
+let engineCheck;
 const selectedPlugin = () => plugins.find(x => x.id === $('plugins').value);
 function pluginSupported(p) {
   return p && !String(p.type ?? '').toLowerCase().startsWith('r') &&
     !String(p.run_mode ?? '').startsWith('native') &&
     Array.isArray(p.parameters) && p.parameters.every(x => fieldKind(x) !== 'unsupported');
+}
+function updateRunButton() {
+  $('start').disabled = !engine || busy || !pluginSupported(selectedPlugin());
 }
 function addOptions(el, entries) {
   el.replaceChildren(...entries.map(([id, name]) => new Option(name, id)));
@@ -21,7 +25,7 @@ function renderParameters() {
   const plugin = selectedPlugin();
   fields = [];
   $('parameters').replaceChildren();
-  $('start').disabled = !engine || busy || !pluginSupported(plugin);
+  updateRunButton();
   if (!pluginSupported(plugin)) {
     $('parameters').textContent = plugin ? '这个插件需要尚未移植的运行模式或控件。' : '请先安装本地插件。';
     return;
@@ -51,9 +55,42 @@ function renderParameters() {
     fields.push([p, input]);
   }
 }
-async function refresh() {
-  try { await call('engine'); engine = true; $('engine').textContent = '已连接 rootless Podman'; }
-  catch { engine = false; $('engine').textContent = '未连接。请在终端启用 podman.socket，然后重试。'; }
+function reconnect() {
+  if (engineCheck) return engineCheck;
+  engine = false;
+  $('engine').textContent = '正在连接本机 Podman…';
+  $('refresh').disabled = true;
+  updateRunButton();
+  engineCheck = (async () => {
+    // The backend can serve requests while its first Podman probe is still running.
+    // Retry briefly: a negative response at startup is not a confirmed outage.
+    let deadline;
+    for (;;) {
+      let failed = false;
+      try { engine = (await call('engine')).ready === true; }
+      catch { failed = true; }
+      if (engine) {
+        $('engine').textContent = '已连接 rootless Podman';
+        return;
+      }
+      const now = performance.now();
+      deadline ??= now + 12000;
+      if (now >= deadline) {
+        $('engine').textContent = failed
+          ? '无法检查 Podman 状态。请重新连接。'
+          : '未连接。请在终端启用 podman.socket，然后重试。';
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(1000, deadline - now)));
+    }
+  })().finally(() => {
+    engineCheck = undefined;
+    $('refresh').disabled = false;
+    updateRunButton();
+  });
+  return engineCheck;
+}
+async function refreshPlugins() {
   const previous = $('plugins').value;
   plugins = (await call('plugins')).plugins ?? [];
   addOptions($('plugins'), plugins.map(p => [p.id, label(p.name, p.id)]));
@@ -61,7 +98,7 @@ async function refresh() {
   renderParameters();
 }
 $('plugins').addEventListener('change', renderParameters);
-click('refresh', refresh);
+click('refresh', reconnect);
 click('help', () => core.invoke('external_link', { url:'https://github.com/SeqCrafter/PrimiGenius/tree/tauri' }));
 click('output-pick', async () => { const result = await dialog.open({ directory: true }); if (result) $('output').value = result; });
 click('install', async () => {
@@ -69,7 +106,7 @@ click('install', async () => {
   if (!path) return;
   if (!window.confirm('安装此插件？只安装你信任的代码。\n' + path)) return;
   await call('install_plugin', { zipPath:path });
-  await refresh();
+  await refreshPlugins();
 });
 function showRun(id) {
   selectedRun = id; seq = 0; $('logs').textContent = ''; $('job').textContent = id || '尚未运行任务。';
@@ -102,7 +139,7 @@ async function poll() {
       if (id === selectedRun) $('job').textContent = entries.at(-1)[1];
       if (id === currentRun && ['done','completed','success','failed','error','cancelled','canceled','stopped','interrupted'].includes(status)) {
         currentRun = ''; busy = false; $('cancel').disabled = true;
-        $('start').disabled = !engine || !pluginSupported(selectedPlugin());
+        updateRunButton();
       }
     }
     if (selectedRun && !entries.some(x => x[0] === selectedRun)) entries.push([selectedRun, selectedRun]);
@@ -137,4 +174,5 @@ click('preview', async () => {
 });
 click('previous', async () => { if (previewId && page > 0) { --page; await readPage(); } });
 click('next', async () => { if (previewId) { ++page; await readPage(); } });
-refresh().then(() => { poll(); setInterval(poll, 1600); }).catch(displayError);
+reconnect().catch(displayError);
+refreshPlugins().then(() => { poll(); setInterval(poll, 1600); }).catch(displayError);
